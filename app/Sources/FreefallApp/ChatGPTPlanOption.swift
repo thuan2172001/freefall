@@ -72,11 +72,16 @@ extension AppState {
     /// Codex's own credential files are never opened.
     func checkChatGPTPlan(then done: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let launches = Self.codexLaunches()
             let result: ChatGPTPlan.SignIn
-            if let launch = Self.codexLaunch() {
-                result = Self.loginStatus(launch.codex, env: launch.env, home: launch.home)
-            } else {
+            if launches.isEmpty {
                 result = .missing
+            } else {
+                result = ChatGPTPlan.pickBest(
+                    candidates: launches,
+                    status: { Self.loginStatus($0.codex, env: $0.env, home: $0.home) },
+                    version: { Self.codexVersion($0.codex, env: $0.env, home: $0.home) }
+                )?.status ?? .missing
             }
             DispatchQueue.main.async {
                 self?.chatgptSignIn = result
@@ -85,17 +90,36 @@ extension AppState {
         }
     }
 
-    /// The trusted `codex` on this Mac and the trimmed environment it runs
-    /// with (no keys, trusted PATH folders only); nil when it is not installed.
-    static func codexLaunch() -> CodexLaunch? {
+    /// Every trusted `codex` on this Mac and the trimmed environment it runs
+    /// with (no keys, trusted PATH folders only), deduplicated by resolved target.
+    static func codexLaunches() -> [CodexLaunch] {
         let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let nvm = (try? FileManager.default.contentsOfDirectory(atPath: home + "/.nvm/versions/node"))?
             .map { "\(home)/.nvm/versions/node/\($0)/bin" } ?? []
-        guard let codex = ChatGPTPlan.find(path: env["PATH"], home: home, explicit: env["FREEFALL_CODEX_BIN"],
-                                           nvmBins: nvm, isTrusted: { ChatGPTPlan.trustedExecutable($0) }) else { return nil }
-        return CodexLaunch(codex: codex, env: ChatGPTPlan.childEnvironment(env, codex: codex, home: home, nvmBins: nvm),
-                           home: home)
+        let candidates = ChatGPTPlan.findAll(path: env["PATH"], home: home, explicit: env["FREEFALL_CODEX_BIN"],
+                                             nvmBins: nvm, isTrusted: { ChatGPTPlan.trustedExecutable($0) })
+        var seenReal = Set<String>()
+        var out: [CodexLaunch] = []
+        for codex in candidates {
+            let real = (codex as NSString).resolvingSymlinksInPath
+            guard seenReal.insert(real).inserted else { continue }
+            out.append(CodexLaunch(codex: codex, env: ChatGPTPlan.childEnvironment(env, codex: codex, home: home, nvmBins: nvm),
+                                   home: home))
+        }
+        return out
+    }
+
+    /// The best trusted `codex` on this Mac and the trimmed environment it runs
+    /// with (no keys, trusted PATH folders only); nil when it is not installed.
+    static func codexLaunch() -> CodexLaunch? {
+        let launches = codexLaunches()
+        guard launches.count > 1 else { return launches.first }
+        return ChatGPTPlan.pickBest(
+            candidates: launches,
+            status: { Self.loginStatus($0.codex, env: $0.env, home: $0.home) },
+            version: { Self.codexVersion($0.codex, env: $0.env, home: $0.home) }
+        )?.candidate
     }
 
     // MARK: - Sign in with ChatGPT
@@ -263,21 +287,15 @@ extension AppState {
     }
 
     private static func loginStatus(_ codex: String, env: [String: String], home: String) -> ChatGPTPlan.SignIn {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: codex)
-        p.arguments = ["login", "status"]
-        p.environment = env  // trimmed: no keys, trusted PATH folders only
-        p.currentDirectoryURL = URL(fileURLWithPath: home)
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return .unknown }
-        let deadline = Date().addingTimeInterval(10)
-        while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-        if p.isRunning { stop(p); return .unknown }
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        return ChatGPTPlan.classify(exitCode: p.terminationStatus, output: text)
+        guard let r = CLIProbe.run(codex, ["login", "status"], environment: env, directory: home, timeout: 10)
+        else { return .unknown }
+        return ChatGPTPlan.classify(exitCode: r.exitCode, output: r.output)
+    }
+
+    private static func codexVersion(_ codex: String, env: [String: String], home: String) -> [Int]? {
+        guard let r = CLIProbe.run(codex, ["--version"], environment: env, directory: home, timeout: 5),
+              r.exitCode == 0 else { return nil }
+        return ChatGPTPlan.parseVersion(r.output)
     }
 }
 

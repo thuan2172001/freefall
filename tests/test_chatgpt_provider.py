@@ -236,6 +236,7 @@ def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
         (0, "Logged in using ChatGPT", "chatgpt"),
         (0, "Logged in using an API key - sk-proj-***ABCDE", "api-key"),
         (1, "Not logged in", "signed-out"),
+        (1, "Error loading configuration: missing field `command`", "unknown"),
         (0, "something new", "unknown"),
     ],
 )
@@ -243,6 +244,46 @@ def test_login_status_is_a_category_never_the_output(rc, out, expected):
     run = lambda argv: SimpleNamespace(returncode=rc, stdout=out, stderr="")  # noqa: E731
     assert chatgpt.login_status("/x/codex", run) == expected
     assert chatgpt.login_status("/x/codex", lambda argv: None) == "unknown"
+
+
+@posix_only
+def test_find_codex_skips_broken_older_nvm_install_for_working_copy(tmp_path):
+    home = tmp_path / "home"
+    old = make_exe(home / ".nvm/versions/node/v20.19.3/bin/codex")
+    old.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.34.0"; exit 0; fi\n'
+        'echo "Error loading configuration: missing field command" >&2; exit 1\n',
+        encoding="utf-8",
+    )
+    current = make_exe(home / ".nvm/versions/node/v16.20.2/bin/codex")
+    current.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\n'
+        'echo "Logged in using ChatGPT"; exit 0\n',
+        encoding="utf-8",
+    )
+    assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) == str(current)
+
+
+@posix_only
+def test_find_codex_prefers_newer_version_when_multiple_signed_out(tmp_path):
+    home = tmp_path / "home"
+    old = make_exe(home / ".nvm/versions/node/v20.19.3/bin/codex")
+    old.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.34.0"; exit 0; fi\n'
+        'echo "Not logged in"; exit 1\n',
+        encoding="utf-8",
+    )
+    current = make_exe(home / ".nvm/versions/node/v16.20.2/bin/codex")
+    current.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo "codex-cli 0.179.0"; exit 0; fi\n'
+        'echo "Not logged in"; exit 1\n',
+        encoding="utf-8",
+    )
+    assert chatgpt.find_codex(None, env={"PATH": ""}, home=home) == str(current)
 
 
 def test_login_status_runs_only_the_cli(codex):

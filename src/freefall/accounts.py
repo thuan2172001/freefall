@@ -47,8 +47,10 @@ SIGNED_IN, API_KEY_ONLY, SIGNED_OUT, UNKNOWN, TIMED_OUT, MISSING = (
 
 def _classify_codex(code: int, text: str) -> str:
     t = text.lower()
-    if code != 0 or "not logged in" in t:
+    if "not logged in" in t:
         return SIGNED_OUT
+    if code != 0:
+        return SIGNED_OUT if not t.strip() else UNKNOWN
     if "chatgpt" in t:
         return SIGNED_IN
     if "api key" in t:

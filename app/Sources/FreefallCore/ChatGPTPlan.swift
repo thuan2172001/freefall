@@ -36,9 +36,18 @@ public enum ChatGPTPlan {
         /// "Sign in with ChatGPT" is offered: Codex is installed and not
         /// signed in with ChatGPT.
         public var canSignIn: Bool { [.signedOut, .apiKey, .unknown].contains(self) }
+        /// Priority when choosing among multiple installed Codex CLIs: a
+        /// signed-in ChatGPT install wins over an API-key or signed-out one,
+        /// and any working CLI wins over one that failed to run.
+        public var rank: Int {
+            switch self {
+            case .chatgpt: return 3
+            case .apiKey: return 2
+            case .signedOut: return 1
+            case .unknown, .missing, .unchecked: return 0
+            }
+        }
     }
-
-    // MARK: - Sign in from the app
 
     /// "Sign in with ChatGPT" runs `codex login` for the user: Codex opens
     /// its own sign-in page in the browser and saves its own sign-in. The
@@ -95,23 +104,91 @@ public enum ChatGPTPlan {
         }
     }
 
+    /// Every trusted `codex` in search order, deduplicated by directory. An
+    /// explicit choice (FREEFALL_CODEX_BIN) must be absolute and trusted, and
+    /// nothing else is tried.
+    public static func findAll(path: String?, home: String, explicit: String? = nil, nvmBins: [String] = [],
+                               cwd: String? = FileManager.default.currentDirectoryPath,
+                               isTrusted: (String) -> Bool) -> [String] {
+        if let explicit, !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
+            let p = (explicit as NSString).expandingTildeInPath
+            return p.hasPrefix("/") && isTrusted(p) ? [p] : []
+        }
+        var seen = Set<String>()
+        var out: [String] = []
+        for dir in candidateDirectories(home: home, nvmBins: nvmBins) + pathDirectories(path, cwd: cwd)
+        where dir.hasPrefix("/") && seen.insert(dir).inserted {
+            let candidate = (dir as NSString).appendingPathComponent("codex")
+            if isTrusted(candidate) { out.append(candidate) }
+        }
+        return out
+    }
+
     /// The absolute path of the first trusted `codex`. An explicit choice
     /// (FREEFALL_CODEX_BIN) must be absolute and trusted, and nothing else
     /// is tried. `isTrusted` checks an absolute path (see `trustedExecutable`).
     public static func find(path: String?, home: String, explicit: String? = nil, nvmBins: [String] = [],
                             cwd: String? = FileManager.default.currentDirectoryPath,
                             isTrusted: (String) -> Bool) -> String? {
-        if let explicit, !explicit.trimmingCharacters(in: .whitespaces).isEmpty {
-            let p = (explicit as NSString).expandingTildeInPath
-            return p.hasPrefix("/") && isTrusted(p) ? p : nil
+        findAll(path: path, home: home, explicit: explicit, nvmBins: nvmBins, cwd: cwd, isTrusted: isTrusted).first
+    }
+
+    /// Numeric version tuple from `codex --version` (for example `codex-cli 0.179.0` -> `[0, 179, 0]`).
+    public static func parseVersion(_ output: String) -> [Int]? {
+        guard let range = output.range(of: #"\b\d+(?:\.\d+)+\b"#, options: .regularExpression) else { return nil }
+        let parts = output[range].split(separator: ".").compactMap { Int($0) }
+        return parts.isEmpty ? nil : parts
+    }
+
+    static func versionLess(_ a: [Int]?, _ b: [Int]?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return false
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case (.some(let x), .some(let y)):
+            let n = max(x.count, y.count)
+            for i in 0..<n {
+                let lx = i < x.count ? x[i] : 0
+                let ly = i < y.count ? y[i] : 0
+                if lx != ly { return lx < ly }
+            }
+            return false
         }
-        var seen = Set<String>()
-        for dir in candidateDirectories(home: home, nvmBins: nvmBins) + pathDirectories(path, cwd: cwd)
-        where dir.hasPrefix("/") && seen.insert(dir).inserted {
-            let candidate = (dir as NSString).appendingPathComponent("codex")
-            if isTrusted(candidate) { return candidate }
+    }
+
+    /// Pick the best Codex CLI when more than one is installed (for example
+    /// an old broken copy in one nvm Node version and a current copy in another).
+    /// Prefers higher sign-in rank (`chatgpt` > `apiKey` > `signedOut` > `unknown`),
+    /// then newer CLI version, then earlier search order.
+    public static func pickBest<T>(candidates: [T], status: (T) -> SignIn,
+                                   version: (T) -> [Int]? = { _ in nil }) -> (candidate: T, status: SignIn)? {
+        guard let first = candidates.first else { return nil }
+        if candidates.count == 1 { return (first, status(first)) }
+        var best = first
+        var bestStatus = status(first)
+        var bestVersion: [Int]?
+        var hasBestVersion = false
+        for candidate in candidates.dropFirst() {
+            let st = status(candidate)
+            if st.rank > bestStatus.rank {
+                best = candidate
+                bestStatus = st
+                bestVersion = nil
+                hasBestVersion = false
+            } else if st.rank == bestStatus.rank {
+                if !hasBestVersion {
+                    bestVersion = version(best)
+                    hasBestVersion = true
+                }
+                let ver = version(candidate)
+                if versionLess(bestVersion, ver) {
+                    best = candidate
+                    bestStatus = st
+                    bestVersion = ver
+                }
+            }
         }
-        return nil
+        return (best, bestStatus)
     }
 
     /// Owned by root or this user, not writable by others, and group-writable
@@ -160,9 +237,14 @@ public enum ChatGPTPlan {
     }
 
     /// `codex login status` -> a category. The text itself is never kept.
+    /// A non-zero exit with an error message other than "not logged in"
+    /// (such as an older CLI crashing on config.toml) is `.unknown`, not `.signedOut`.
     public static func classify(exitCode: Int32, output: String) -> SignIn {
         let t = output.lowercased()
-        if exitCode != 0 || t.contains("not logged in") { return .signedOut }
+        if t.contains("not logged in") { return .signedOut }
+        if exitCode != 0 {
+            return t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .signedOut : .unknown
+        }
         if t.contains("chatgpt") { return .chatgpt }
         if t.contains("api key") { return .apiKey }
         return .unknown
