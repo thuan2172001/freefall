@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var hotkey: Hotkey?
     var stopHotkey: Hotkey?
     var openHotkey: Hotkey?
+    var shortcutsPaused = false
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
@@ -103,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
+        state.setShortcutsPaused = { [weak self] paused in self?.setShortcutsPaused(paused) }
         registerShortcuts()
         state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
@@ -279,18 +281,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelWatch = []
     }
 
-    /// Talk (hold), open the command box, and the optional extra stop
+    /// Temporarily unregisters global hotkeys while recording a new shortcut in
+    /// Settings so Freefall's own Carbon hotkeys never swallow the pressed keys.
+    func setShortcutsPaused(_ paused: Bool) {
+        shortcutsPaused = paused
+        if paused {
+            hotkey = nil
+            stopHotkey = nil
+            openHotkey = nil
+        } else {
+            registerShortcuts()
+        }
+    }
+
+    /// Talk, open the command box, and the optional extra stop
     /// shortcut, from Settings. Esc twice is separate (the input tap) and always on.
     func registerShortcuts() {
         hotkey = nil
         stopHotkey = nil
         openHotkey = nil
+        guard !shortcutsPaused else { return }
         var taken: [String] = []
         let talk = state.companion.talk
         refreshIndicator()  // the tooltip names the chosen talk shortcut
         let h = Hotkey(id: 1, keyCode: UInt32(talk.keyCode), modifiers: talk.carbonModifiers,
-                       down: { [weak self] in self?.state.startListening() },
-                       up: { [weak self] in self?.state.stopListening() })
+                       down: { [weak self] in self?.state.talkKeyDown() },
+                       up: { [weak self] in self?.state.talkKeyUp() })
         if h.registered { hotkey = h } else { taken.append(talk.display) }
         if let stop = state.companion.stop {
             let s = Hotkey(id: 2, keyCode: UInt32(stop.keyCode), modifiers: stop.carbonModifiers,
@@ -435,11 +451,9 @@ enum AppWindows {
         case "settings":
             view = AnyView(SettingsView(state: state))
             title = "Settings"
-            style.insert(.fullSizeContentView)
         case "history":
             view = AnyView(HistoryView(state: state))
             title = "History"
-            style.insert(.fullSizeContentView)
         case "disclosure":
             view = AnyView(DisclosureView(state: state, done: onboardingDone))
             title = "What Freefall sends"
@@ -453,11 +467,6 @@ enum AppWindows {
         if name == "onboarding" {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
-        }
-        if name == "settings" || name == "history" {
-            // Quiet chrome like the mock: no visible title, content runs under the bar.
-            w.titleVisibility = .hidden
-            w.titlebarAppearsTransparent = true
         }
         return w
     }

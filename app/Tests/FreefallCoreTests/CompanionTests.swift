@@ -27,6 +27,7 @@ import Testing
         let d = freshDefaults()
         var s = CompanionSettings()
         s.talk = Shortcut("option+cmd+k")!
+        s.talkMode = .smart
         s.stop = Shortcut("control+option+cmd+.")!
         s.microphoneUID = "BuiltInMicrophoneDevice"
         s.memoryEnabled = false
@@ -34,7 +35,30 @@ import Testing
         let back = CompanionSettings.load(from: d)
         #expect(back == s)
         #expect(back.talk.display == "⌥⌘K")
+        #expect(back.talkMode == .smart)
         #expect(back.stop?.display == "⌃⌥⌘.")
+    }
+
+    @Test func talkTriggerSupportsToggleSmartAndHold() {
+        var t = TalkTrigger(tapThreshold: 0.35)
+        // Toggle: press starts, release does nothing, second press stops.
+        #expect(t.keyDown(mode: .toggle, isListening: false, at: 1.0) == .start)
+        #expect(t.keyUp(mode: .toggle, isListening: true, at: 1.1) == .none)
+        #expect(t.keyDown(mode: .toggle, isListening: true, at: 5.0) == .stop)
+        #expect(t.keyUp(mode: .toggle, isListening: false, at: 5.1) == .none)
+
+        // Hold: press starts, release stops.
+        #expect(t.keyDown(mode: .hold, isListening: false, at: 10.0) == .start)
+        #expect(t.keyUp(mode: .hold, isListening: true, at: 10.1) == .stop)
+
+        // Smart quick tap (< 0.35s): stays listening until second press.
+        #expect(t.keyDown(mode: .smart, isListening: false, at: 20.0) == .start)
+        #expect(t.keyUp(mode: .smart, isListening: true, at: 20.15) == .none)
+        #expect(t.keyDown(mode: .smart, isListening: true, at: 24.0) == .stop)
+
+        // Smart hold (>= 0.35s): stops on release.
+        #expect(t.keyDown(mode: .smart, isListening: false, at: 30.0) == .start)
+        #expect(t.keyUp(mode: .smart, isListening: true, at: 30.5) == .stop)
     }
 
     @Test func unreadableOrUnsafeSavedSettingsFallBack() {

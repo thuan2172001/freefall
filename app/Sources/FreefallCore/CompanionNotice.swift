@@ -154,6 +154,24 @@ public struct CompanionNotice: Equatable, Sendable {
             full: "To use Live, start the brain with a cloud --stt, or set stt in ~/.config/freefall/config.toml. "
                 + "If you just changed Settings > Voice, try again in a moment.")
     }
+
+    /// Live could not start or stopped with an error from the brain (`live.state.error`).
+    /// Names the missing API key directly instead of silently flipping the Live switch back off.
+    public static func liveFailed(_ message: String) -> CompanionNotice {
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = msg.lowercased()
+        if lower.contains("gemini_api_key") || lower.contains("no gemini api key") {
+            return CompanionNotice(
+                short: "Gemini key needed: Live is off",
+                full: "Live mode needs a Gemini API key. Add GEMINI_API_KEY in Settings > Models.")
+        }
+        if lower.contains("openai_api_key") || lower.contains("no openai api key") {
+            return CompanionNotice(
+                short: "OpenAI key needed: Live is off",
+                full: "Live mode needs an OpenAI API key. Add OPENAI_API_KEY in Settings > Models.")
+        }
+        return error(code: "live", message: msg.isEmpty ? "Live mode stopped." : msg)
+    }
 }
 
 /// When to try the brain again after the connection drops: a few quick tries

@@ -57,7 +57,7 @@ public enum Disclosure {
     /// scripted fakes, push to talk turned off, the loopback Whisper server and
     /// the speech models the brain runs itself (audio/local_speech.py).
     private static let offlineSpecs: Set<String> = [
-        "local", "heuristic", "none", "fake", "off", "whisper-local", "parakeet", "canary", "whisper",
+        "local", "local-live", "heuristic", "none", "fake", "off", "whisper-local", "parakeet", "canary", "whisper",
     ]
     /// Servers the user runs: named only when their address is not loopback.
     private static let selfHosted: [String: String] = [

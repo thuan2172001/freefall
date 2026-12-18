@@ -140,14 +140,74 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// Live backends the app may start. Untested ones (the Qwen Omni stub) and
 /// the offline fake stay reachable from `freefall-client` for development only.
 public enum LiveProviders {
+    public struct Option: Equatable, Sendable, Identifiable {
+        public let spec: String
+        public let title: String
+        public let subtitle: String
+        public let keyAccount: String?
+        public let isLocal: Bool
+        public var id: String { spec }
+    }
+
     public static let appDefault = "gemini-live:gemini-live-1"
-    public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai"]
+    public static let openAIDefault = "openai-realtime:gpt-realtime-2.1"
+    public static let localDefault = "local-live:auto"
+    public static let appVendors: Set<String> = [
+        "gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "local-live",
+    ]
+
+    /// Cloud-first Live choices shown in Settings > Voice.
+    public static let options: [Option] = [
+        Option(spec: appDefault, title: "Gemini Live (Cloud)",
+               subtitle: "Lowest latency audio + continuous screen stream. Needs GEMINI_API_KEY.",
+               keyAccount: "GEMINI_API_KEY", isLocal: false),
+        Option(spec: openAIDefault, title: "OpenAI Realtime (Cloud)",
+               subtitle: "Cloud realtime audio + screen frames. Needs OPENAI_API_KEY.",
+               keyAccount: "OPENAI_API_KEY", isLocal: false),
+        Option(spec: localDefault, title: "Local hands-free (On-device mic)",
+               subtitle: "No Gemini/OpenAI key. Local VAD + on-device speech + your selected main model.",
+               keyAccount: nil, isLocal: true),
+    ]
+
+    /// Plain warning shown before/when using Local hands-free Live so the trade-offs are clear.
+    public static let localWarning =
+        "Local Live trade-offs: higher latency (0.5 s pause + CPU speech-to-text before your main model acts), "
+        + "energy-based voice detection (loud keyboards, room noise, or Mac speakers without headphones can trigger it), "
+        + "and screen capture happens when you finish speaking rather than continuous 1 fps video. "
+        + "Parakeet v3 is fastest for English; pick Whisper Turbo for Vietnamese."
 
     /// `spec` when the app may use it, else the default.
     public static func forApp(_ spec: String?) -> String {
         guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
               appVendors.contains(vendor.lowercased()) else { return appDefault }
         return s
+    }
+
+    /// True when Live keeps microphone audio on this Mac (`local-live:*`).
+    public static func isLocal(_ spec: String?) -> Bool {
+        guard let s = spec, let vendor = s.split(separator: ":").first else { return false }
+        return vendor.lowercased() == "local-live"
+    }
+
+    /// Keychain account required by `spec`, or nil for local Live.
+    public static func keyAccount(for spec: String?) -> String? {
+        let vendor = forApp(spec).split(separator: ":").first.map { $0.lowercased() } ?? ""
+        switch vendor {
+        case "gemini-live", "gemini", "gemini-duplex": return "GEMINI_API_KEY"
+        case "openai-realtime", "realtime", "openai": return "OPENAI_API_KEY"
+        default: return nil
+        }
+    }
+
+    /// Short label for the popover and Settings summary.
+    public static func displayName(for spec: String?) -> String {
+        let vendor = forApp(spec).split(separator: ":").first.map { $0.lowercased() } ?? ""
+        switch vendor {
+        case "gemini-live", "gemini", "gemini-duplex": return "Gemini Live"
+        case "openai-realtime", "realtime", "openai": return "OpenAI Realtime"
+        case "local-live": return "Local hands-free"
+        default: return "Live"
+        }
     }
 }
 
@@ -168,6 +228,21 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
         .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
               note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
     ]
+
+    /// True for Whisper models (99 languages including Vietnamese).
+    /// Parakeet v3 and Canary only cover European languages.
+    public var supportsVietnamese: Bool { id.hasPrefix("whisper:") }
+
+    /// Short language capability badge for Settings > Voice.
+    public var languageBadge: String {
+        switch id {
+        case "parakeet:v3": return "Fast EN · 25 EU langs (no Vietnamese)"
+        case "canary:180m-flash": return "EN / DE / ES / FR only"
+        case "whisper:small": return "99 langs · incl. Vietnamese"
+        case "whisper:turbo": return "99 langs · best Vietnamese"
+        default: return ""
+        }
+    }
 
     /// The saved choice, or nil (cloud) when it names no model here.
     public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
@@ -228,6 +303,12 @@ public struct LiveState: Codable, Equatable, Sendable {
     public var provider: String?
     public var fps: Double?
     public var error: String?
+    public init(on: Bool, provider: String? = nil, fps: Double? = nil, error: String? = nil) {
+        self.on = on
+        self.provider = provider
+        self.fps = fps
+        self.error = error
+    }
 }
 
 public struct LiveTranscript: Codable, Equatable, Sendable {

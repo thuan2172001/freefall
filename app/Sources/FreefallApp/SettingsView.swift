@@ -44,27 +44,37 @@ struct SettingsView: View {
             }
             .navigationSplitViewColumnWidth(170)
         } detail: {
-            Group {
-                switch pane ?? .general {
-                case .general: general
-                case .models: models
-                case .safety: safety
-                case .privacy: privacy
-                case .shortcuts: shortcuts
-                case .voice: voice
-                case .about: about
-                }
-            }
-            .formStyle(.grouped)
-            .toggleStyle(CanopySwitch())
-            .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
                 Text((pane ?? .general).rawValue).font(T.title).foregroundStyle(P.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20).padding(.top, 14)
+                    .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 10)
+                Divider().overlay(P.hairline)
+                Group {
+                    switch pane ?? .general {
+                    case .general: general
+                    case .models: models
+                    case .safety: safety
+                    case .privacy: privacy
+                    case .shortcuts: shortcuts
+                    case .voice: voice
+                    case .about: about
+                    }
+                }
+                .formStyle(.grouped)
+                .toggleStyle(CanopySwitch())
+                .clipped()
             }
         }
         .tint(P.canopy)
         .frame(width: 700, height: 520)
+        .onAppear { applyRequestedPane() }
+        .onChange(of: state.requestedSettingsPane) { _, _ in applyRequestedPane() }
+    }
+
+    private func applyRequestedPane() {
+        guard let raw = state.requestedSettingsPane, let target = Pane(rawValue: raw) else { return }
+        pane = target
+        state.requestedSettingsPane = nil
     }
 
     var general: some View {
@@ -316,18 +326,48 @@ struct SettingsView: View {
         }
     }
 
+    private static let talkPresets: [Shortcut] = [
+        SystemShortcuts.fallbackTalk,        // ⌃⇧Space
+        Shortcut("option+space")!,           // ⌥Space
+        Shortcut("option+z")!,               // ⌥Z
+        Shortcut("f5")!,                     // F5
+    ]
+
     var shortcuts: some View {
-        Form {
+        let pause: (Bool) -> Void = { state.setShortcutsPaused?($0) }
+        return Form {
+            Section(header: FormHeader("Talk trigger")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("Talk mode", selection: Binding(get: { state.companion.talkMode }, set: { state.companion.talkMode = $0 })) {
+                        ForEach(TalkMode.allCases, id: \.self) { m in
+                            Text(m.title).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(state.companion.talkMode.note).font(T.callout).foregroundStyle(P.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk (hold)") {
+                LabeledContent(state.companion.talkMode == .hold ? "Talk (hold)" : "Talk shortcut") {
                     ShortcutRecorder(current: state.companion.talk, others: [state.companion.stop, state.companion.open],
-                                     clearable: false) { s in
+                                     clearable: false, onRecordingChanged: pause) { s in
                         if let s { state.companion.talk = s }
+                    }
+                }
+                LabeledContent("Quick picks") {
+                    HStack(spacing: 6) {
+                        let otherKeys = [state.companion.stop, state.companion.open].compactMap { $0 }
+                        ForEach(Self.talkPresets.filter { ShortcutRules.allowed($0, others: otherKeys) }, id: \.self) { preset in
+                            Button(preset.display) { state.companion.talk = preset }
+                                .buttonStyle(SecondaryButton())
+                                .disabled(state.companion.talk == preset)
+                        }
                     }
                 }
                 LabeledContent("Open the command box") {
                     ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop],
-                                     clearable: true) { s in
+                                     clearable: true, onRecordingChanged: pause) { s in
                         state.companion.open = s
                     }
                 }
@@ -335,13 +375,13 @@ struct SettingsView: View {
                 LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
                 LabeledContent("Also stop with") {
                     ShortcutRecorder(current: state.companion.stop, others: [state.companion.talk, state.companion.open],
-                                     clearable: true) { s in
+                                     clearable: true, onRecordingChanged: pause) { s in
                         state.companion.stop = s
                     }
                 }
                 LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
                 if let note = state.shortcutNote { Text(note).font(T.callout).foregroundStyle(P.cutaway) }
-                Text("Esc twice always stops everything and cannot be changed. Shortcuts macOS already uses (Spotlight, screenshots, app switching and others) are refused.")
+                Text("Press Change then press your shortcut (include ⌃, ⌥ or ⌘, or use a Function key). Esc twice always stops everything.")
                     .font(T.callout).foregroundStyle(P.ink2)
                 if state.companion.talk != .defaultTalk {
                     Button("Restore ⌃Space") { state.companion.talk = .defaultTalk }.buttonStyle(LinkButton())
@@ -351,10 +391,28 @@ struct SettingsView: View {
     }
 
     @ViewState var microphoneList: [AudioInputDevice] = []
+    @ViewState var showAdvancedWhisper = false
+
+    private func openKeySetup(_ account: String) {
+        keyAccount = account
+        keyDraft = KeychainDraft()
+        pane = .models
+    }
 
     var voice: some View {
         Form {
-            Section(header: FormHeader("Voice")) {
+            Section(header: FormHeader("Live mode (hands-free)")) {
+                Picker("Live backend", selection: $state.liveProvider) {
+                    ForEach(LiveProviders.options) { opt in
+                        Text(opt.title).tag(opt.spec)
+                    }
+                    if !LiveProviders.options.contains(where: { $0.spec == state.liveProvider }) {
+                        Text(state.liveProvider).tag(state.liveProvider)
+                    }
+                }
+                liveBackendStatus
+            }
+            Section(header: FormHeader("Speech input (microphone & push-to-talk)")) {
                 Picker("Microphone", selection: Binding(get: { state.companion.microphoneUID ?? "" },
                                                         set: { state.companion.microphoneUID = $0.isEmpty ? nil : $0 })) {
                     Text("System default").tag("")
@@ -363,38 +421,29 @@ struct SettingsView: View {
                         Text("Not connected (system default)").tag(uid)
                     }
                 }
-                LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone opens while you hold the talk keys, and stays open while Live is on. A chosen microphone that is unplugged falls back to the system default.")
-                    .font(T.callout).foregroundStyle(P.ink2)
-            }
-            Section(header: FormHeader("Speech to text")) {
-                Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Voice stays on this Mac")
-                        Text("Your speech is turned into text by a Whisper server on this Mac (\(BrainLaunch.Voice.localURL)), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on, because it streams your voice to its model. Set up the server once: the README section Voice that stays on your Mac.")
-                            .font(T.callout).foregroundStyle(P.ink2)
-                        if let m = LocalSpeechModel.named(state.speechModel) {
-                            // The model wins over this switch, so off here does not mean Live can start.
-                            Text("\(m.name) is picked below, in Speech recognition. Live mode stays off while it is, even with this switch off.")
-                                .font(T.callout).foregroundStyle(P.ink2)
-                        }
-                    }
-                }
                 Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
                     state.voiceLanguage = code
                     state.brainSettingsChanged()
                 })) {
                     ForEach(BrainLaunch.Voice.languages, id: \.code) { Text($0.name).tag($0.code) }
                 }
-                Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Freefall starts.")
-                    .font(T.callout).foregroundStyle(P.ink2)
+                SpeechRecognitionSection(state: state, openKeySetup: openKeySetup)
+                DisclosureGroup("Advanced: Local Whisper server (\(BrainLaunch.Voice.localURL))", isExpanded: $showAdvancedWhisper) {
+                    Toggle(isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Use local Whisper HTTP server")
+                            Text("Routes push-to-talk to your own Whisper server on 127.0.0.1 instead of cloud speech. Cloud Live stays off while this is on.")
+                                .font(T.callout).foregroundStyle(P.ink2)
+                        }
+                    }
+                    LabeledContent("Audio format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
+                }
             }
-            SpeechRecognitionSection(state: state)
-            Section(header: FormHeader("Spoken replies")) {
+            Section(header: FormHeader("Spoken replies (text-to-speech)")) {
                 Toggle(isOn: $state.voiceOn) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Speak replies")
-                        Text("Off by default. Answers are always written on screen; this reads them out loud too.")
+                        Text("Speak replies aloud")
+                        Text("Off by default. Answers are always written on screen; turn this on to read replies aloud too.")
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
@@ -427,15 +476,78 @@ struct SettingsView: View {
                         .accessibilityHint("Speaks one sample line in the chosen voice. No microphone needed.")
                 }
                 .disabled(!state.voiceOn)
-                Text(state.voiceEngine == .system
-                     ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
-                     : (KeychainStore.has(account: "OPENAI_API_KEY")
-                        ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
-                        : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))
-                    .font(T.callout).foregroundStyle(P.ink2)
+                HStack(spacing: 6) {
+                    Text(state.voiceEngine == .system
+                         ? "Spoken on this Mac: no key, nothing leaves your computer."
+                         : (state.keyIsSaved("OPENAI_API_KEY")
+                            ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams."
+                            : "Needs OPENAI_API_KEY. Until then replies are spoken on this Mac."))
+                        .font(T.callout).foregroundStyle(P.ink2)
+                    if state.voiceEngine == .openai && !state.keyIsSaved("OPENAI_API_KEY") {
+                        Spacer(minLength: 4)
+                        Button("Add key") { openKeySetup("OPENAI_API_KEY") }.buttonStyle(LinkButton())
+                    }
+                }
+                if state.voiceOn && LiveProviders.isLocal(state.liveProvider) {
+                    Text("Tip: use headphones with Local hands-free Live so Mac speakers do not re-trigger the microphone.")
+                        .font(T.callout).foregroundStyle(P.hold)
+                }
             }
         }
-        .onAppear { microphoneList = state.microphones.inputDevices() }
+        .onAppear {
+            microphoneList = state.microphones.inputDevices()
+            if state.voiceLocal { showAdvancedWhisper = true }
+        }
+    }
+
+    @ViewBuilder
+    private var liveBackendStatus: some View {
+        if LiveProviders.isLocal(state.liveProvider) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12)).foregroundStyle(P.hold).padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Local hands-free warning (Cloud is recommended when you have a key)")
+                            .font(T.label).foregroundStyle(P.ink)
+                        Text(LiveProviders.localWarning)
+                            .font(T.callout).foregroundStyle(P.ink2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Text("Runs actions through your main model (\(state.provider)). Speech model: \(LocalSpeechModel.named(state.speechModel)?.name ?? "Auto (Parakeet v3 for EN · Whisper Turbo for VI)").")
+                    .font(T.caption).foregroundStyle(P.ink3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(P.hold.opacity(0.55), lineWidth: 1))
+        } else {
+            let account = LiveProviders.keyAccount(for: state.liveProvider)
+            let hasKey = account.map { state.keyIsSaved($0) } ?? true
+            HStack(spacing: 6) {
+                Image(systemName: hasKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 11)).foregroundStyle(hasKey ? P.landed : P.hold)
+                Text(hasKey
+                     ? "\(LiveProviders.displayName(for: state.liveProvider)) is ready (\(account ?? "") saved). Lowest latency audio + continuous screen stream."
+                     : "\(LiveProviders.displayName(for: state.liveProvider)) needs \(account ?? "an API key") to start. Add the key or switch Live backend to Local hands-free.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !hasKey, let account {
+                    Spacer(minLength: 4)
+                    Button("Add key") { openKeySetup(account) }.buttonStyle(LinkButton())
+                }
+            }
+            if state.voiceKeptLocal {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(P.hold).padding(.top, 2)
+                    Text("Cloud Live is blocked while on-device speech is active below. Pick Cloud for Speech recognition, or switch Live backend above to Local hands-free.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 
     @ViewState var launchAtLogin = false

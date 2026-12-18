@@ -86,6 +86,8 @@ import Testing
         #expect(Disclosure.recipients(provider: "DeepSeek", model: "deepseek-flash", liveProvider: nil, openAIKey: false) == ["DeepSeek"])
         // Local and Demo models keep frames on the Mac.
         #expect(Disclosure.recipients(provider: "Local", liveProvider: nil, openAIKey: false).isEmpty)
+        #expect(Disclosure.recipients(provider: "Local", liveProvider: "local-live:auto", openAIKey: false).isEmpty)
+        #expect(Disclosure.recipients(provider: "Anthropic", liveProvider: "local-live:auto", openAIKey: false) == ["Anthropic"])
         #expect(Disclosure.recipients(provider: "Demo", liveProvider: nil, openAIKey: true) == ["OpenAI"])
         #expect(Disclosure.list(["A", "B"]) == "A and B")
     }

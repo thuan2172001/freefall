@@ -79,6 +79,19 @@ import Testing
         }
     }
 
+    @Test func liveFailedExplainsMissingKeyWithinLabelLimit() {
+        let gemini = CompanionNotice.liveFailed("ProviderError: no Gemini API key (set GEMINI_API_KEY)")
+        #expect(gemini.short == "Gemini key needed: Live is off" && gemini.short.count <= CompanionNotice.limit)
+        #expect(gemini.full.contains("GEMINI_API_KEY") && gemini.full.contains("Settings > Models"))
+
+        let openai = CompanionNotice.liveFailed("ProviderError: no OpenAI API key (set OPENAI_API_KEY)")
+        #expect(openai.short == "OpenAI key needed: Live is off" && openai.short.count <= CompanionNotice.limit)
+        #expect(openai.full.contains("OPENAI_API_KEY") && openai.full.contains("Settings > Models"))
+
+        let quota = CompanionNotice.liveFailed("HTTP 429: quota exceeded for live session requests on this key")
+        #expect(quota.short.count <= CompanionNotice.limit && quota.full.contains("quota"))
+    }
+
     @Test func retriesBackOffThenStop() {
         let p = ReconnectPolicy()
         #expect((1...5).compactMap { p.delay(before: $0) } == [0.5, 1, 2, 4, 8])
