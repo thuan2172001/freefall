@@ -40,6 +40,14 @@ import Testing
         #expect(LiveProviders.forApp(nil) == LiveProviders.appDefault)
         #expect(LiveProviders.forApp("openai-realtime:gpt-realtime-2.1") == "openai-realtime:gpt-realtime-2.1")
         #expect(LiveProviders.forApp("gemini-live:gemini-4-live") == "gemini-live:gemini-4-live")
+        #expect(LiveProviders.forApp("local-live:auto") == "local-live:auto")
+        #expect(LiveProviders.isLocal("local-live:auto") && !LiveProviders.isLocal(LiveProviders.appDefault))
+        #expect(LiveProviders.keyAccount(for: "local-live:auto") == nil)
+        #expect(LiveProviders.keyAccount(for: LiveProviders.appDefault) == "GEMINI_API_KEY")
+        #expect(LiveProviders.keyAccount(for: LiveProviders.openAIDefault) == "OPENAI_API_KEY")
+        #expect(BrainLaunch.Voice.languages.contains { $0.code == "vi" })
+        #expect(LocalSpeechModel.named("whisper:turbo")?.supportsVietnamese == true)
+        #expect(LocalSpeechModel.named("parakeet:v3")?.supportsVietnamese == false)
     }
 
     @Test func defaultIsGeminiLive1AndDuplexIsAChoice() {

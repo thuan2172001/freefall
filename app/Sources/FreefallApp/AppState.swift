@@ -305,6 +305,15 @@ final class AppState: ObservableObject {
     }
     /// Set by the app delegate: re-register the global shortcuts.
     var shortcutsChanged: (() -> Void)?
+    /// Set by the app delegate: temporarily unregister global hotkeys while
+    /// recording a new shortcut so Freefall never swallows the pressed keys.
+    var setShortcutsPaused: ((Bool) -> Void)?
+    /// Optional Settings pane name requested by a deep-link button (e.g. "Shortcuts").
+    @Published var requestedSettingsPane: String?
+    /// State machine for talk shortcut (`toggle`, `smart`, `hold`).
+    var talkTrigger = TalkTrigger()
+    private var listenEscLocal: Any?
+    private var listenEscGlobal: Any?
     /// A shortcut another app or macOS already holds, in plain words.
     @Published var shortcutNote: String?
     /// Why the open shortcut does not work on this Mac (set when shortcuts
@@ -342,11 +351,18 @@ final class AppState: ObservableObject {
         didSet {
             guard speechModel != oldValue else { return }
             defaults.set(speechModel, forKey: "speechModel")
-            if !speechModel.isEmpty && live { endLive(notify: true) }
+            if !speechModel.isEmpty && live && !LiveProviders.isLocal(liveProvider) { endLive(notify: true) }
             brainSettingsChanged()
         }
     }
-    @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
+    @Published var liveProvider: String {
+        didSet {
+            guard liveProvider != oldValue else { return }
+            defaults.set(liveProvider, forKey: "liveProvider")
+            if live { endLive(notify: true) }
+            brainSettingsChanged()
+        }
+    }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
@@ -570,7 +586,7 @@ final class AppState: ObservableObject {
     /// to its model, so turning it on ends Live; then restart our brain.
     func setVoiceLocal(_ on: Bool) {
         voiceLocal = on
-        if on && live { endLive(notify: true) }
+        if on && live && !LiveProviders.isLocal(liveProvider) { endLive(notify: true) }
         brainSettingsChanged()
     }
 
@@ -978,8 +994,8 @@ final class AppState: ObservableObject {
                 self.reconnectAttempt = 0
                 self.notify(.reconnected, state: .done)
             }
-            // A reconnect keeps Live on, unless the voice now stays on this Mac.
-            if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
+            // A reconnect keeps Live on, unless a cloud Live backend is blocked by local-only voice.
+            if self.live && (LiveProviders.isLocal(self.liveProvider) || (!self.voiceKeptLocal && !self.voiceStaysLocal)) {
                 s.startLive(provider: LiveProviders.forApp(self.liveProvider))
             } else if self.live {
                 self.endLive(notify: false)
@@ -999,8 +1015,24 @@ final class AppState: ObservableObject {
         }
         s.events.liveState = { [weak self, weak s] l in
             guard let self, let s, self.session === s else { return }
-            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
-            if !l.on && self.live { self.endLive(notify: false) }
+            if let err = l.error {
+                self.liveDetail = err
+            } else if let p = l.provider {
+                if LiveProviders.isLocal(p) {
+                    let stt = p.dropFirst("local-live:".count)
+                    self.liveDetail = stt.isEmpty || stt == "auto" ? "Local hands-free" : "Local · \(stt)"
+                } else {
+                    self.liveDetail = "\(p.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps"
+                }
+            } else {
+                self.liveDetail = nil
+            }
+            if !l.on {
+                if self.live { self.endLive(notify: false) }
+                if let err = l.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                    self.notify(.liveFailed(err), state: .error)
+                }
+            }
         }
         s.events.say = { [weak self] text in
             self?.demoSaid = text
@@ -1301,9 +1333,10 @@ final class AppState: ObservableObject {
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { wantsLive = false; endLive(notify: true); return }
-        // Live streams the mic to its model: refused while the voice stays on
-        // this Mac (the brain refuses it too), before asking for any consent.
-        if voiceKeptLocal || voiceStaysLocal {
+        // Cloud Live streams the mic to its model: refused while the voice stays
+        // on this Mac (the brain refuses it too), before asking for any consent.
+        // Local hands-free Live keeps the mic on this Mac, so it works with local speech.
+        if !LiveProviders.isLocal(liveProvider) && (voiceKeptLocal || voiceStaysLocal) {
             wantsLive = false
             notify(.liveRefused(model: LocalSpeechModel.named(speechModel), whisperServer: voiceLocal), state: .error)
             return
@@ -1341,7 +1374,23 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
-    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// Talk shortcut pressed: delegates to `TalkTrigger` (`toggle`, `smart`, or `hold`).
+    func talkKeyDown() {
+        switch talkTrigger.keyDown(mode: companion.talkMode, isListening: listening, at: audioClock()) {
+        case .start: startListening()
+        case .stop: stopListening()
+        case .none: break
+        }
+    }
+
+    /// Talk shortcut released: ends recording in `hold` mode or after a long hold in `smart` mode.
+    func talkKeyUp() {
+        if talkTrigger.keyUp(mode: companion.talkMode, isListening: listening, at: audioClock()) == .stop {
+            stopListening()
+        }
+    }
+
+    /// Start voice recording. In Live mode the mic is already open.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
@@ -1360,19 +1409,63 @@ final class AppState: ObservableObject {
             try mic.start()
             listening = true
             overlay.model.set(state: .listening)
+            if companion.talkMode != .hold { installListenCancelMonitor() }
         } catch {
             endAudioCapture()
+            talkTrigger.reset()
             overlay.model.showError("Microphone unavailable")
         }
     }
 
     func stopListening() {
         guard listening, !live else { return }
+        removeListenCancelMonitor()
+        talkTrigger.reset()
         mic.stop()
         endAudioCapture()
         listening = false
         session?.endAudio()
         overlay.model.set(state: .thinking)
+    }
+
+    /// Cancel an active voice recording without sending it to speech-to-text.
+    func cancelListening() {
+        guard listening, !live else { return }
+        removeListenCancelMonitor()
+        talkTrigger.reset()
+        mic.stop()
+        endAudioCapture()
+        listening = false
+        session?.userStop()
+        overlay.model.setMicLevel(0)
+        overlay.model.set(state: .idle)
+    }
+
+    private func installListenCancelMonitor() {
+        removeListenCancelMonitor()
+        let isPlainEsc: (NSEvent) -> Bool = { e in
+            e.keyCode == Shortcut.escapeKeyCode
+                && Shortcut.modifiers(fromFlags: UInt64(e.modifierFlags.rawValue)).isEmpty
+        }
+        listenEscLocal = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self, self.listening, isPlainEsc(e) else { return e }
+            self.cancelListening()
+            return nil
+        }
+        listenEscGlobal = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard isPlainEsc(e) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.listening else { return }
+                self.cancelListening()
+            }
+        }
+    }
+
+    private func removeListenCancelMonitor() {
+        if let m = listenEscLocal { NSEvent.removeMonitor(m) }
+        if let m = listenEscGlobal { NSEvent.removeMonitor(m) }
+        listenEscLocal = nil
+        listenEscGlobal = nil
     }
 
     // MARK: - Companion: microphone, answer, memory

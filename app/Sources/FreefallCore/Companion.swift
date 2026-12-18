@@ -1,11 +1,87 @@
 import Foundation
 
+/// How the talk shortcut starts and finishes a voice recording.
+public enum TalkMode: String, Codable, CaseIterable, Sendable {
+    /// Press once to start talking, press again to send (Esc cancels).
+    case toggle
+    /// Quick tap (< 0.35 s) toggles hands-free; hold (>= 0.35 s) sends on release.
+    case smart
+    /// Classic push-to-talk: hold to record, release to send.
+    case hold
+
+    public var title: String {
+        switch self {
+        case .toggle: return "Press to toggle"
+        case .smart: return "Smart (tap / hold)"
+        case .hold: return "Hold to talk"
+        }
+    }
+
+    public var note: String {
+        switch self {
+        case .toggle: return "Press once to start talking, press again to send. Press Esc while recording to cancel."
+        case .smart: return "Quick tap starts hands-free (press again to send, Esc to cancel). Hold and release for quick commands."
+        case .hold: return "Hold the shortcut while speaking; release to send."
+        }
+    }
+}
+
+/// Pure state machine for the talk shortcut (`toggle`, `smart`, `hold`).
+public struct TalkTrigger: Sendable {
+    public enum Action: Equatable, Sendable { case none, start, stop }
+
+    public var tapThreshold: TimeInterval
+    private var pressedAt: TimeInterval?
+
+    public init(tapThreshold: TimeInterval = 0.35) {
+        self.tapThreshold = tapThreshold
+    }
+
+    public mutating func keyDown(mode: TalkMode, isListening: Bool, at now: TimeInterval) -> Action {
+        switch mode {
+        case .hold:
+            pressedAt = nil
+            return isListening ? .none : .start
+        case .toggle:
+            pressedAt = nil
+            return isListening ? .stop : .start
+        case .smart:
+            if isListening {
+                pressedAt = nil
+                return .stop
+            }
+            pressedAt = now
+            return .start
+        }
+    }
+
+    public mutating func keyUp(mode: TalkMode, isListening: Bool, at now: TimeInterval) -> Action {
+        switch mode {
+        case .hold:
+            pressedAt = nil
+            return isListening ? .stop : .none
+        case .toggle:
+            pressedAt = nil
+            return .none
+        case .smart:
+            guard let started = pressedAt else { return .none }
+            pressedAt = nil
+            guard isListening else { return .none }
+            return (now - started) >= tapThreshold ? .stop : .none
+        }
+    }
+
+    public mutating func reset() { pressedAt = nil }
+}
+
 /// Companion settings: shortcuts, microphone, memory. Stored as one JSON
 /// value in UserDefaults so a new field never breaks older saved settings.
 /// Launch at login is not stored here: SMAppService is the source of truth.
 public struct CompanionSettings: Codable, Equatable, Sendable {
-    /// Hold to talk.
+    /// Talk shortcut.
     public var talk = Shortcut.defaultTalk
+    /// How the talk shortcut triggers recording (press-to-toggle, smart tap/hold, or hold).
+    public var talkMode: TalkMode = .toggle
     /// An extra stop shortcut. Esc twice always stops too and cannot be turned off.
     public var stop: Shortcut?
     /// Opens the command box from any app (default ⇧⌘Space; nil = none). It
@@ -51,11 +127,12 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
         if let data = try? JSONEncoder().encode(self) { d.set(data, forKey: Self.defaultsKey) }
     }
 
-    enum CodingKeys: String, CodingKey { case talk, stop, open, microphoneUID, memoryEnabled }
+    enum CodingKeys: String, CodingKey { case talk, talkMode, stop, open, microphoneUID, memoryEnabled }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         talk = (try? c.decodeIfPresent(Shortcut.self, forKey: .talk)) ?? Shortcut.defaultTalk
+        talkMode = (try? c.decodeIfPresent(TalkMode.self, forKey: .talkMode)) ?? .toggle
         stop = try? c.decodeIfPresent(Shortcut.self, forKey: .stop)
         // Settings saved before the open shortcut existed get the default;
         // an explicit "none" (null) stays none.
@@ -71,6 +148,7 @@ public struct CompanionSettings: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(talk, forKey: .talk)
+        try c.encode(talkMode, forKey: .talkMode)
         try c.encodeIfPresent(stop, forKey: .stop)
         try c.encode(open, forKey: .open)  // null when turned off, so it is not reset to the default
         try c.encodeIfPresent(microphoneUID, forKey: .microphoneUID)

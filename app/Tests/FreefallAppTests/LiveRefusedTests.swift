@@ -1,3 +1,4 @@
+import FreefallClient
 import FreefallCore
 import Testing
 @testable import FreefallApp
@@ -57,5 +58,37 @@ import Testing
         #expect(!OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains("Live"))
         state.speechModel = "whisper:small"
         #expect(OnboardingView(state: state, flow: .walked(to: .voice)).speechNote.contains("Live mode stays off"))
+    }
+
+    /// When the brain rejects `live.start` (for example no GEMINI_API_KEY),
+    /// Live turns off and reports the error instead of resetting silently to idle.
+    @Test func brainLiveErrorTurnsLiveOffAndShowsReason() {
+        let state = onboardingState()
+        let session = ClientSession(config: SessionConfig())
+        state.session = session
+        state.wire(session)
+        state.live = true
+        state.overlay.model.set(state: .listening)
+
+        session.events.liveState(LiveState(on: false, provider: "gemini-live:gemini-live-1", fps: nil,
+                                           error: "ProviderError: no Gemini API key (set GEMINI_API_KEY)"))
+
+        #expect(!state.live)
+        #expect(state.overlay.model.state == .error)
+        #expect(state.overlay.model.labelText == "Gemini key needed: Live is off")
+        #expect(state.answerIsProblem)
+        #expect(state.answer?.contains("GEMINI_API_KEY") == true)
+    }
+
+    /// Local hands-free Live keeps the mic on this Mac, so it is not refused
+    /// when an on-device speech model (like Whisper Turbo) is selected.
+    @Test func localLiveIsNotRefusedByLocalSpeechModel() {
+        let state = onboardingState()
+        state.liveProvider = LiveProviders.localDefault
+        state.speechModel = "whisper:turbo"
+        state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+        state.setLive(true)
+        // Must not fail with the local-voice refusal notice (mic may be unavailable in headless tests).
+        #expect(state.answer?.contains("choose Cloud") != true)
     }
 }

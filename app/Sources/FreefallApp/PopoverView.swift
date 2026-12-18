@@ -172,8 +172,10 @@ struct PopoverView: View {
                 .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
-            .help("Talk: hold \(state.companion.talk.display)")
+            .accessibilityLabel(state.listening ? "Stop and send" : "Talk")
+            .help(state.companion.talkMode == .hold
+                  ? "Talk: hold \(state.companion.talk.display)"
+                  : "Talk: press \(state.companion.talk.display) to start, press again to send (Esc cancels)")
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
@@ -191,16 +193,29 @@ struct PopoverView: View {
     /// The talk shortcut, in words, right under the field (users asked for a
     /// shortcut that already existed), plus the instant commands.
     var talkHint: some View {
-        HStack(spacing: 6) {
-            Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+        let lead: String
+        let tail: String
+        switch state.companion.talkMode {
+        case .toggle:
+            lead = "Press"
+            tail = "to talk · again to send"
+        case .smart:
+            lead = "Tap/hold"
+            tail = "to talk"
+        case .hold:
+            lead = "Hold"
+            tail = "to talk from any app"
+        }
+        return HStack(spacing: 6) {
+            Text(lead).font(T.caption).foregroundStyle(P.ink2)
             Keycap(text: state.companion.talk.display)
-            Text("to talk from any app").font(T.caption).foregroundStyle(P.ink2)
+            Text(tail).font(T.caption).foregroundStyle(P.ink2)
             Spacer(minLength: 4)
             Text("Instant: \u{201C}scroll down\u{201D}").font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
                 .help("Instant commands need no model: " + Freefall.instantExamples.joined(separator: ", "))
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Talk shortcut: hold \(state.companion.talk.words), from any app")
+        .accessibilityLabel("Talk shortcut: \(lead.lowercased()) \(state.companion.talk.words) \(tail)")
     }
 
     /// Under the talk hint: the shortcut was changed for this Mac, or the
@@ -213,7 +228,10 @@ struct PopoverView: View {
             if dismissable {
                 Button("OK") { state.talkMovedNote = nil }.buttonStyle(LinkButton())
             } else {
-                Button("Change") { openSettings() }.buttonStyle(LinkButton())
+                Button("Change") {
+                    state.requestedSettingsPane = SettingsView.Pane.shortcuts.rawValue
+                    openSettings()
+                }.buttonStyle(LinkButton())
             }
         }
     }
@@ -235,8 +253,16 @@ struct PopoverView: View {
         HStack(spacing: 8) {
             Circle().fill(state.live ? P.canopy : P.ink3).frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Live").font(T.label).foregroundStyle(P.ink)
-                Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
+                HStack(spacing: 5) {
+                    Text("Live").font(T.label).foregroundStyle(P.ink)
+                    Text("· \(LiveProviders.displayName(for: state.liveProvider))")
+                        .font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
+                }
+                Text(state.live
+                     ? (state.liveDetail ?? "Listening and watching")
+                     : (LiveProviders.isLocal(state.liveProvider)
+                        ? "Hands-free local mic · uses \(state.provider)"
+                        : "Talk while it watches and acts"))
                     .font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
             }
             Spacer()
