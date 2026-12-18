@@ -126,11 +126,10 @@ public struct AXNode: CustomStringConvertible {
             guard h.role != "AXApplication" else { return h }
             return (h.frame?.contains(p) ?? false) ? h : nil
         }
-        // A hit on a leaf is final; a hit on a container (window, group) is
-        // refined by walking down, because some apps answer coarse hit tests
-        // when their window is not on the current Space.
-        let containers: Set<String> = ["AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea"]
-        if let h = hit, !containers.contains(h.role) { return h }
+        // A hit on a leaf is final; a hit on a container (window, group, tab bar,
+        // toolbar, web area) is refined by walking down, because browsers and
+        // inactive windows often answer coarse hit tests on the container.
+        if let h = hit, !Self.containerRoles.contains(h.role) { return h }
         var best: (AXNode, CGFloat)?
         let roots = hit.map { $0.role == "AXApplication" ? allWindows : [$0] } ?? allWindows
         var stack = roots.filter { $0.frame?.contains(p) ?? false }
@@ -157,11 +156,25 @@ public struct AXNode: CustomStringConvertible {
         return nil
     }
 
+    public static let containerRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+        "AXTabGroup", "AXToolbar", "AXWebArea", "AXSheet", "AXPopover", "AXList", "AXOutline",
+    ]
+    public static let nonPressableContainerRoles: Set<String> = [
+        "AXApplication", "AXWindow", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+        "AXTabGroup", "AXToolbar", "AXWebArea", "AXSheet", "AXPopover",
+    ]
     public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     public static let pressRoles: Set<String> = [
         "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
         "AXLink", "AXDisclosureTriangle", "AXMenuBarItem", "AXTab",
     ]
+
+    public static func canAXPress(role: String, actions: [String]) -> Bool {
+        guard actions.contains(kAXPressAction) else { return false }
+        if pressRoles.contains(role) { return true }
+        return !nonPressableContainerRoles.contains(role)
+    }
 
     public var isText: Bool { Self.textRoles.contains(role) }
     public var isPressable: Bool { Self.pressRoles.contains(role) || actions.contains(kAXPressAction) && role != "AXWindow" }
