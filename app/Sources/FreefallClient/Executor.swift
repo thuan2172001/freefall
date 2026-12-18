@@ -479,7 +479,7 @@ public final class Executor {
     /// Press a button-like element, or focus a text element.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
         var node: AXNode? = hit
-        for _ in 0..<4 {
+        for _ in 0..<6 {
             guard let n = node else { break }
             if n.isText {
                 let t = clock.now()
@@ -489,7 +489,7 @@ public final class Executor {
                 obs["focused"] = String(AXNode.application(pid: n.pid).focused.map { CFEqual($0.element, n.element) } ?? false)
                 return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: obs, planned: planned, cursor: cursor)
             }
-            if AXNode.pressRoles.contains(n.role), n.actions.contains(kAXPressAction) {
+            if AXNode.canAXPress(role: n.role, actions: n.actions) {
                 let t = clock.now()
                 guard n.perform(kAXPressAction) else { return nil }
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: n.summary, planned: planned, cursor: cursor)

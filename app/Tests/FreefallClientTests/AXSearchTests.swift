@@ -72,4 +72,18 @@ import Testing
         #expect(AXSearch.isSecure(role: "AXSecureTextField", subrole: ""))
         #expect(!AXSearch.isSecure(role: "AXTextField", subrole: ""))
     }
+
+    @Test func browserContainersAreRefinedAndPressableWebTargetsAllowAXPress() {
+        #expect(AXNode.containerRoles.contains("AXTabGroup"))
+        #expect(AXNode.containerRoles.contains("AXToolbar"))
+        #expect(AXNode.containerRoles.contains("AXWebArea"))
+        #expect(AXNode.canAXPress(role: "AXRadioButton", actions: [kAXPressAction]))
+        #expect(AXNode.canAXPress(role: "AXTab", actions: [kAXPressAction]))
+        #expect(AXNode.canAXPress(role: "AXRow", actions: [kAXPressAction]))
+        #expect(AXNode.canAXPress(role: "AXGroup", actions: [kAXPressAction]))
+        #expect(!AXNode.canAXPress(role: "AXTabGroup", actions: [kAXPressAction]))
+        #expect(!AXNode.canAXPress(role: "AXWindow", actions: [kAXPressAction]))
+        #expect(!AXNode.canAXPress(role: "AXWebArea", actions: [kAXPressAction]))
+        #expect(!AXNode.canAXPress(role: "AXButton", actions: []))
+    }
 }
