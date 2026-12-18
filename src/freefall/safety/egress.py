@@ -55,6 +55,8 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
         if vendor == "structured":  # structured:<provider spec>
             return bool(rest) and is_local("provider", rest, cfg)
         return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
+    if kind == "live provider" and vendor == "local-live":
+        return True
     if vendor in OFFLINE_PROVIDERS:
         return True
     return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
