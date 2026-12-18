@@ -253,17 +253,57 @@ public enum AgentAccounts {
     static let configVariables = ["CLAUDE_CONFIG_DIR"]
 
     /// The status of one CLI: find it, run its status command, classify.
+    /// For Codex, when multiple trusted copies exist (for example across nvm
+    /// versions), probes them in parallel and picks the best working result so
+    /// an older broken install does not shadow a signed-in copy.
     public static func check(_ cli: AgentCLI, env: [String: String], home: String, nvmBins: [String] = [],
                              timeout: TimeInterval = timeout,
                              isTrusted: (String) -> Bool = { ChatGPTPlan.trustedExecutable($0) }) -> AgentAccount {
         let explicit = cli.explicitVariable.flatMap { env[$0] }
-        guard let exe = find(cli, path: env["PATH"], home: home, explicit: explicit, nvmBins: nvmBins, isTrusted: isTrusted)
-        else { return .missing }
-        var child = ChatGPTPlan.childEnvironment(env, codex: exe, home: home, nvmBins: nvmBins)
-        for k in configVariables { if let v = env[k] { child[k] = v } }
-        guard let r = CLIProbe.run(exe, cli.statusArguments, environment: child, directory: home, timeout: timeout)
-        else { return .timedOut }
-        return cli.classify(exitCode: r.exitCode, output: r.output)
+        let candidates: [String]
+        if cli == .codex {
+            var seenReal = Set<String>()
+            candidates = ChatGPTPlan.findAll(path: env["PATH"], home: home, explicit: explicit,
+                                             nvmBins: nvmBins, isTrusted: isTrusted).filter {
+                seenReal.insert(($0 as NSString).resolvingSymlinksInPath).inserted
+            }
+        } else {
+            candidates = find(cli, path: env["PATH"], home: home, explicit: explicit,
+                              nvmBins: nvmBins, isTrusted: isTrusted).map { [$0] } ?? []
+        }
+        guard !candidates.isEmpty else { return .missing }
+        func probe(_ exe: String) -> AgentAccount {
+            var child = ChatGPTPlan.childEnvironment(env, codex: exe, home: home, nvmBins: nvmBins)
+            for k in configVariables { if let v = env[k] { child[k] = v } }
+            guard let r = CLIProbe.run(exe, cli.statusArguments, environment: child, directory: home, timeout: timeout)
+            else { return .timedOut }
+            return cli.classify(exitCode: r.exitCode, output: r.output)
+        }
+        if candidates.count == 1 { return probe(candidates[0]) }
+        let lock = NSLock()
+        let group = DispatchGroup()
+        var results = [AgentAccount](repeating: .unknown, count: candidates.count)
+        for (i, exe) in candidates.enumerated() {
+            group.enter()
+            Thread.detachNewThread {
+                let r = probe(exe)
+                lock.lock()
+                results[i] = r
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.wait()
+        let rank: (AgentAccount) -> Int = {
+            switch $0 {
+            case .signedIn: return 4
+            case .apiKeyOnly: return 3
+            case .signedOut: return 2
+            case .unknown: return 1
+            case .timedOut, .missing, .checking: return 0
+            }
+        }
+        return results.max(by: { rank($0) < rank($1) }) ?? .unknown
     }
 
     /// Every CLI at once; returns when all answered or ran out of time.

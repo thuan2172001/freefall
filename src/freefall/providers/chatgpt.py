@@ -239,6 +239,101 @@ def _path_dirs(env: dict[str, str]) -> list[str]:
     return out
 
 
+_VERSION_RE = re.compile(r"\b(\d+(?:\.\d+)+)\b")
+_STATUS_RANK = {"chatgpt": 3, "api-key": 2, "signed-out": 1, "unknown": 0}
+
+
+def parse_version(text: str) -> tuple[int, ...] | None:
+    """Numeric version tuple from `codex --version` (for example `codex-cli 0.179.0` -> (0, 179, 0))."""
+    m = _VERSION_RE.search(text or "")
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _version_less(a: tuple[int, ...] | None, b: tuple[int, ...] | None) -> bool:
+    if b is None:
+        return False
+    if a is None:
+        return True
+    n = max(len(a), len(b))
+    for i in range(n):
+        la = a[i] if i < len(a) else 0
+        lb = b[i] if i < len(b) else 0
+        if la != lb:
+            return la < lb
+    return False
+
+
+def find_codex_candidates(
+    config: Any = None, env: dict[str, str] | None = None, home: Path | None = None
+) -> list[str]:
+    """Every trusted `codex` executable in search order, deduplicated by resolved target.
+
+    An explicit `codex_bin` / FREEFALL_CODEX_BIN returns at most that single
+    trusted path, and nothing else is tried."""
+    if ownership_issue():
+        return []
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
+    if explicit:
+        p = os.path.expanduser(explicit)
+        found = trusted_executable(p) if os.path.isabs(p) else None
+        return [found] if found else []
+    seen_dirs: set[str] = set()
+    seen_real: set[str] = set()
+    out: list[str] = []
+    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+        if folder in seen_dirs or not _safe_owner(Path(folder)):
+            continue
+        seen_dirs.add(folder)
+        found = trusted_executable(os.path.join(folder, "codex"))
+        if found:
+            real = os.path.realpath(found)
+            if real not in seen_real:
+                seen_real.add(real)
+                out.append(found)
+    return out
+
+
+def select_codex(
+    candidates: Sequence[str],
+    *,
+    status_fn: Callable[[str], str] | None = None,
+    version_fn: Callable[[str], tuple[int, ...] | None] | None = None,
+) -> str | None:
+    """Pick the best Codex CLI among multiple trusted installs.
+
+    Prefers higher sign-in rank (chatgpt > api-key > signed-out > unknown),
+    then newer `codex --version`, then earlier search order."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    get_status = status_fn or login_status
+    get_version = version_fn or codex_version
+    best = candidates[0]
+    best_rank = _STATUS_RANK.get(get_status(best), 0)
+    best_ver: tuple[int, ...] | None = None
+    has_best_ver = False
+    for candidate in candidates[1:]:
+        rank = _STATUS_RANK.get(get_status(candidate), 0)
+        if rank > best_rank:
+            best = candidate
+            best_rank = rank
+            best_ver = None
+            has_best_ver = False
+        elif rank == best_rank:
+            if not has_best_ver:
+                best_ver = get_version(best)
+                has_best_ver = True
+            ver = get_version(candidate)
+            if _version_less(best_ver, ver):
+                best = candidate
+                best_ver = ver
+    return best
+
+
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
     """Absolute path to the user's Codex CLI, or None. Looks only; never installs.
 
@@ -246,24 +341,19 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     a trusted executable, and nothing else is tried. Otherwise the usual install
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
-    `trusted_executable`. Callers keep the returned path and use it for every
-    Codex command they run."""
-    if ownership_issue():
-        return None
-    env = os.environ if env is None else env
-    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
-    if explicit:
-        p = os.path.expanduser(explicit)
-        return trusted_executable(p) if os.path.isabs(p) else None
-    seen: set[str] = set()
-    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
-            continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
-    return None
+    `trusted_executable`. When more than one trusted install exists (for example
+    an old broken copy in one nvm Node version and a current copy in another),
+    picks the best working copy. Callers keep the returned path and use it for
+    every Codex command they run."""
+    candidates = find_codex_candidates(config, env=env, home=home)
+    if len(candidates) <= 1:
+        return candidates[0] if candidates else None
+    run_probe = lambda argv: _run(argv, timeout=5, env=env, home=home)  # noqa: E731
+    return select_codex(
+        candidates,
+        status_fn=lambda c: login_status(c, run_probe),
+        version_fn=lambda c: codex_version(c, run_probe),
+    )
 
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
@@ -311,9 +401,16 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     return out
 
 
-def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
+def _run(
+    argv: list[str],
+    timeout: float = 15,
+    *,
+    env: dict[str, str] | None = None,
+    home: Path | None = None,
+) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
+    work_home = home or Path.home()
     try:
         return subprocess.run(
             argv,
@@ -321,22 +418,34 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             text=True,
             timeout=timeout,
             stdin=subprocess.DEVNULL,
-            env=child_env(argv[0]),
-            cwd=str(Path.home()),
+            env=child_env(argv[0], env=env, home=work_home),
+            cwd=str(work_home),
         )
     except (OSError, subprocess.SubprocessError):
         return None
 
 
+def codex_version(codex: str, run: Callable[..., Any] = _run) -> tuple[int, ...] | None:
+    """Version tuple from `codex --version`, or None when unavailable."""
+    r = run([codex, "--version"])
+    if r is None or r.returncode != 0:
+        return None
+    return parse_version(f"{r.stdout or ''}\n{r.stderr or ''}")
+
+
 def login_status(codex: str, run: Callable[..., Any] = _run) -> str:
     """ "chatgpt", "api-key", "signed-out" or "unknown". Runs `codex login status`
-    and classifies its words; the output itself is never returned or printed."""
+    and classifies its words; the output itself is never returned or printed.
+    A non-zero exit with an error message other than "not logged in" (such as an
+    older CLI crashing on config.toml) is "unknown", not "signed-out"."""
     r = run([codex, "login", "status"])
     if r is None:
         return "unknown"
     text = f"{r.stdout or ''}\n{r.stderr or ''}".lower()
-    if r.returncode != 0 or "not logged in" in text:
+    if "not logged in" in text:
         return "signed-out"
+    if r.returncode != 0:
+        return "signed-out" if not text.strip() else "unknown"
     if "chatgpt" in text:
         return "chatgpt"
     if "api key" in text:

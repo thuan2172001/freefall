@@ -89,11 +89,42 @@ import Testing
         #expect(ChatGPTPlan.classify(exitCode: 0, output: "Logged in using ChatGPT\n") == .chatgpt)
         #expect(ChatGPTPlan.classify(exitCode: 0, output: "Logged in using an API key - sk-***1") == .apiKey)
         #expect(ChatGPTPlan.classify(exitCode: 1, output: "Not logged in") == .signedOut)
+        #expect(ChatGPTPlan.classify(exitCode: 1, output: "Error loading configuration: missing field `command`") == .unknown)
         #expect(ChatGPTPlan.classify(exitCode: 0, output: "") == .unknown)
         #expect(ChatGPTPlan.SignIn.chatgpt.usable && !ChatGPTPlan.SignIn.apiKey.usable && !ChatGPTPlan.SignIn.missing.usable)
         for s in [ChatGPTPlan.SignIn.unchecked, .missing, .chatgpt, .apiKey, .signedOut, .unknown] {
             #expect(!s.summary.isEmpty && !s.summary.contains("sk-"))
         }
         #expect(ChatGPTPlan.explainer.contains("never reads your Codex sign-in"))
+    }
+
+    @Test func picksWorkingOrNewerCodexAcrossMultipleInstalls() {
+        let old = "/h/.nvm/versions/node/v20.19.3/bin/codex"
+        let current = "/h/.nvm/versions/node/v16.20.2/bin/codex"
+        let all = ChatGPTPlan.findAll(
+            path: "", home: "/h",
+            nvmBins: ["/h/.nvm/versions/node/v16.20.2/bin", "/h/.nvm/versions/node/v20.19.3/bin"],
+            cwd: "/w", isTrusted: { $0 == old || $0 == current })
+        #expect(all == [old, current])
+        #expect(ChatGPTPlan.parseVersion("codex-cli 0.179.0\n") == [0, 179, 0])
+        #expect(ChatGPTPlan.parseVersion("codex-cli 0.34.0") == [0, 34, 0])
+        #expect(ChatGPTPlan.parseVersion("no version here") == nil)
+
+        // Broken older copy (.unknown) loses to signed-in copy (.chatgpt).
+        let signedIn = ChatGPTPlan.pickBest(
+            candidates: all,
+            status: { $0 == old ? .unknown : .chatgpt })
+        #expect(signedIn?.candidate == current && signedIn?.status == .chatgpt)
+
+        // When both are signed out, newer Codex CLI version wins.
+        let newer = ChatGPTPlan.pickBest(
+            candidates: all,
+            status: { _ in .signedOut },
+            version: { $0 == old ? [0, 34, 0] : [0, 179, 0] })
+        #expect(newer?.candidate == current && newer?.status == .signedOut)
+
+        // When both tie on status and version, search order wins.
+        let tied = ChatGPTPlan.pickBest(candidates: all, status: { _ in .unknown }, version: { _ in nil })
+        #expect(tied?.candidate == old)
     }
 }

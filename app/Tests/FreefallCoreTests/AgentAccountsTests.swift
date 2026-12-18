@@ -148,6 +148,25 @@ import Testing
         #expect(AgentCLI.antigravity.classify(exitCode: 2, output: "") == .signedOut)
     }
 
+    @Test func brokenOlderNvmCodexDoesNotShadowSignedInCopy() throws {
+        let oldBin = root + "/.nvm/versions/node/v20.19.3/bin"
+        let newBin = root + "/.nvm/versions/node/v16.20.2/bin"
+        try FileManager.default.createDirectory(atPath: oldBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: newBin, withIntermediateDirectories: true)
+        let writeFake: (String, String) throws -> Void = { path, script in
+            try ("#!/bin/sh\n[ \"$1\" = --ff-warm ] && exit 0\n" + script + "\n")
+                .write(toFile: path, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            _ = CLIProbe.run(path, ["--ff-warm"], environment: [:], directory: root, timeout: 30)
+        }
+        try writeFake(oldBin + "/codex", "echo 'Error loading configuration: missing field command' >&2; exit 1")
+        try writeFake(newBin + "/codex", "echo 'Logged in using ChatGPT'; exit 0")
+        let account = AgentAccounts.check(
+            .codex, env: ["HOME": root, "PATH": ""], home: root,
+            nvmBins: [oldBin, newBin], timeout: 5, isTrusted: onlyFakes)
+        #expect(account == .signedIn)
+    }
+
     @Test func claudeLeadsToAnAPIKeyNotItsPlan() {
         // Anthropic does not let other apps route requests through a Claude plan.
         #expect(AgentCLI.claude.route == .manual("Anthropic"))
