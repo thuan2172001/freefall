@@ -105,6 +105,11 @@ _STOP_WORDS = {
     "الغاء",
     "ألغ",
     "الغ",
+    # Vietnamese
+    "dừng",
+    "dừng lại",
+    "dừng ngay",
+    "hủy bỏ",
     # Hindi, Chinese, Japanese, Korean, Russian
     "रुको",
     "बंद करो",
