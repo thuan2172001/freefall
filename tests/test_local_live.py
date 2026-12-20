@@ -108,3 +108,44 @@ def test_local_cascade_backend_vad_transcribe_delegate_and_stop():
         ("task", {"op": "delegate", "text": "open Safari"}),
         ("task", {"op": "stop"}),
     ]
+
+
+def test_local_cascade_warms_stt_and_reuses_early_transcript():
+    warmed = []
+    transcribe_calls = []
+
+    class EarlyFakeSTT:
+        async def warm(self) -> None:
+            warmed.append(True)
+
+        async def transcribe(self, pcm: bytes, rate: int) -> str:
+            transcribe_calls.append(len(pcm))
+            return "open YouTube"
+
+    async def go():
+        backend = LocalCascadeBackend(
+            "auto", config=Config(), silence_ms=650, min_speech_ms=0, early=True, stt=EarlyFakeSTT()
+        )
+        await backend.connect("SYS", [])
+        got = []
+
+        async def reader():
+            async for ev in backend.events():
+                got.append(ev)
+
+        task = asyncio.create_task(reader())
+        chunk_s = 0.04
+        for _ in range(10):
+            await backend.send_audio(_tone(chunk_s), 24_000)
+        for _ in range(20):
+            await backend.send_audio(_silence(chunk_s), 24_000)
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        await backend.close()
+        await task
+        return got
+
+    events = asyncio.run(go())
+    assert warmed == [True]
+    assert len(transcribe_calls) == 1
+    assert [e.text for e in events if e.kind == "transcript_in" and e.final] == ["open YouTube"]

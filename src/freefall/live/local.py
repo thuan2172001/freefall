@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 from ..audio import local_speech
+from ..audio.early import EarlyTranscriber
 from ..audio.stt import make_stt
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..audio.vad import EnergyVAD, rms_dbfs
@@ -119,29 +120,33 @@ class LocalCascadeBackend:
         model: str = "auto",
         *,
         config: Any,
-        silence_ms: int = 900,
+        silence_ms: int = 700,
         min_speech_ms: int = 320,
+        early: bool = True,
         stt: Any = None,
     ):
         self._requested = model or "auto"
         self._cfg = config
-        self.silence_ms = max(600, int(silence_ms))
+        self.silence_ms = max(550, int(silence_ms))
         self.min_speech_ms = max(0, int(min_speech_ms))
+        self.early = bool(early)
         self._stt = stt
         self.model = self._requested
         self.name = f"local-live:{self.model}"
-        # Hands-free room mic needs slightly stricter open threshold and longer
-        # pause tolerance than push-to-talk so keyboard clicks do not trigger
-        # Whisper ("you") and mid-sentence pauses do not split a request in two.
+        # Hands-free room mic needs a stricter open threshold than push-to-talk
+        # so keyboard clicks do not trigger Whisper ("you"), while EarlyTranscriber
+        # runs STT inside the silence hangover so replies start immediately.
         self._vad = EnergyVAD(
             rate=self.audio_rate,
             min_db=-38.0,
             start_ms=180,
             hangover_ms=self.silence_ms,
         )
+        self._early: EarlyTranscriber | None = None
         self._events: asyncio.Queue[LiveEvent | None] = asyncio.Queue()
-        self._utterances: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=2)
+        self._utterances: asyncio.Queue[tuple[bytes, EarlyTranscriber | None] | None] = asyncio.Queue(maxsize=2)
         self._worker: asyncio.Task | None = None
+        self._warm_task: asyncio.Task | None = None
         self._call_seq = 0
         self._closed = False
 
@@ -151,44 +156,87 @@ class LocalCascadeBackend:
             self.model = spec
             self.name = f"local-live:{spec}"
             self._stt = make_stt(spec, self._cfg)
+        warm = getattr(self._stt, "warm", None)
+        if callable(warm):
+            self._warm_task = asyncio.create_task(self._warm_stt(warm))
         self._worker = asyncio.create_task(self._transcribe_loop())
+
+    async def _warm_stt(self, warm: Any) -> None:
+        try:
+            await warm()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # First real transcribe will surface any persistent load failure.
+            pass
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         if self._closed or not pcm:
             return
         chunk = resample_pcm16(pcm, rate, self.audio_rate) if rate != self.audio_rate else pcm
+        fed_early = False
         for ev in self._vad.feed(chunk, emit_speech=False):
             if ev.kind == "start":
                 await self._events.put(LiveEvent("activity", active=True))
+                if self.early and self._stt is not None:
+                    if self._early is not None:
+                        self._early.cancel()
+                    self._early = EarlyTranscriber(
+                        self._stt,
+                        self.audio_rate,
+                        pause_ms=250,
+                        min_db=-38.0,
+                        noise_db=self._vad.noise_db,
+                    )
+                    self._early.feed(chunk, self._vad.utterance)
+                    fed_early = True
             elif ev.kind == "end":
                 await self._events.put(LiveEvent("activity", active=False))
+                early, self._early = self._early, None
+                if early is not None and not fed_early and ev.pcm:
+                    early.feed(chunk, ev.pcm)
+                    fed_early = True
                 if ev.pcm:
-                    self._enqueue_utterance(ev.pcm)
+                    self._enqueue_utterance(ev.pcm, early)
+                elif early is not None:
+                    early.cancel()
+        if self._early is not None and not fed_early:
+            self._early.feed(chunk, self._vad.utterance)
 
-    def _enqueue_utterance(self, pcm: bytes) -> None:
+    def _enqueue_utterance(self, pcm: bytes, early: EarlyTranscriber | None = None) -> None:
         if self._utterances.full():
             try:
-                self._utterances.get_nowait()
+                dropped = self._utterances.get_nowait()
+                if dropped is not None and dropped[1] is not None:
+                    dropped[1].cancel()
             except asyncio.QueueEmpty:
                 pass
         try:
-            self._utterances.put_nowait(pcm)
+            self._utterances.put_nowait((pcm, early))
         except asyncio.QueueFull:
-            pass
+            if early is not None:
+                early.cancel()
 
     async def _transcribe_loop(self) -> None:
         while not self._closed:
-            pcm = await self._utterances.get()
-            if pcm is None or self._closed:
+            item = await self._utterances.get()
+            if item is None or self._closed:
                 return
+            pcm, early = item
             # Trim trailing hangover silence before checking minimum duration.
             voiced_ms = (len(pcm) / 2 / self.audio_rate) * 1000 - self.silence_ms
             if self.min_speech_ms and voiced_ms < self.min_speech_ms and rms_dbfs(pcm) < -30.0:
+                if early is not None:
+                    early.cancel()
                 continue
             if not heard_speech(pcm, self.audio_rate):
+                if early is not None:
+                    early.cancel()
                 continue
             try:
-                raw = await self._stt.transcribe(pcm, self.audio_rate)
+                raw = await early.take() if early is not None else None
+                if raw is None:
+                    raw = await self._stt.transcribe(pcm, self.audio_rate)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -239,21 +287,27 @@ class LocalCascadeBackend:
         if self._closed:
             return
         self._closed = True
-        if self._worker is not None:
-            self._worker.cancel()
-            try:
-                await self._worker
-            except asyncio.CancelledError:
-                pass
-            self._worker = None
+        if self._early is not None:
+            self._early.cancel()
+            self._early = None
+        for task in (self._warm_task, self._worker):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._warm_task = None
+        self._worker = None
         await self._events.put(None)
 
 
 def create(model: str, config: Any, **kw) -> LocalCascadeBackend:
-    # Default hangover is 900 ms for natural pauses; ignore shorter cloud VAD defaults (e.g. 300 ms).
+    # 700 ms hangover balances natural pauses with fast hands-free response;
+    # EarlyTranscriber overlaps STT with the trailing silence.
     requested = int(kw.get("silence_ms") or 0)
     return LocalCascadeBackend(
         model or "auto",
         config=config,
-        silence_ms=max(900, requested),
+        silence_ms=max(700, requested),
     )
