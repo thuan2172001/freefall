@@ -21,8 +21,8 @@ use crate::consent;
 use crate::disclosure;
 use crate::fakes;
 use crate::owner;
-use crate::privacy::{CaptureScope, TargetBinding, private_display};
-use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
+use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
 use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -89,6 +89,29 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err("--text needs a non-empty request".into());
     }
     Ok(a)
+}
+
+/// Platforms whose `--private` session starts on the display showing the
+/// bound app (`private_display`) instead of display 1. On Windows and X11
+/// the app can sit on any monitor; a Wayland window stream is one display,
+/// which this picks too. macOS keeps display 1.
+fn picks_private_display(platform: Option<&str>) -> bool {
+    matches!(platform, Some("windows" | "linux"))
+}
+
+/// The display a `--private` session starts on when there are several: the
+/// one showing most of the bound app's top window. On Linux a window may not
+/// count as on screen yet at startup (X11 marks a window it starts tracking
+/// as not painted until Damage reports it drawn), so with none found the
+/// session starts on display 1, as before; capture still checks the bound
+/// instance on every frame. Windows keeps refusing (None).
+fn startup_private_display(
+    platform: Option<&str>,
+    binding: TargetBinding,
+    displays: &[DisplayInfo],
+    windows: &[WindowInfo],
+) -> Option<u32> {
+    private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
 }
 
 pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]";
@@ -228,12 +251,17 @@ pub fn run_with_output(
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
+        let display = if picks_private_display(cfg.platform.as_deref()) {
             match backends.capture.displays().as_slice() {
                 [] => return Err("no display".into()),
                 [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
+                displays => startup_private_display(
+                    cfg.platform.as_deref(),
+                    hooks.target,
+                    displays,
+                    &backends.capture.windows(),
+                )
+                .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
             }
         } else {
             1
@@ -764,6 +792,62 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn linux_and_windows_start_private_mode_on_the_apps_display() {
+        let platform = |name: &str| ClientConfig::new(name).platform;
+        assert!(picks_private_display(platform("freefall-linux/0.2.0").as_deref()));
+        assert!(picks_private_display(platform("freefall-windows/0.2.0").as_deref()));
+        assert!(!picks_private_display(platform("freefall-macos/0.2.0").as_deref()));
+        assert!(!picks_private_display(None));
+    }
+
+    #[test]
+    fn linux_private_mode_starts_on_display_one_while_no_window_is_painted() {
+        let app = TargetBinding {
+            pid: 4242,
+            start_time: 7,
+        };
+        let display = |id, x| DisplayInfo {
+            id,
+            width_pt: 1280.0,
+            height_pt: 800.0,
+            scale: 1.0,
+            origin: [x, 0.0],
+        };
+        let displays = [display(1, 0.0), display(2, 1280.0)];
+        let on_second = [1400.0, 50.0, 400.0, 300.0];
+        // X11 at startup: the window is tracked but not painted yet.
+        let unpainted = [WindowInfo {
+            owner: app,
+            rect: on_second,
+            on_screen: false,
+        }];
+        assert_eq!(
+            startup_private_display(Some("linux"), app, &displays, &unpainted),
+            Some(1)
+        );
+        assert_eq!(startup_private_display(Some("linux"), app, &displays, &[]), Some(1));
+        // Windows still refuses a target with no visible window.
+        assert_eq!(
+            startup_private_display(Some("windows"), app, &displays, &unpainted),
+            None
+        );
+        // A window that is on screen picks its display, as before.
+        let painted = [WindowInfo {
+            owner: app,
+            rect: on_second,
+            on_screen: true,
+        }];
+        assert_eq!(
+            startup_private_display(Some("linux"), app, &displays, &painted),
+            Some(2)
+        );
+        assert_eq!(
+            startup_private_display(Some("windows"), app, &displays, &painted),
+            Some(2)
+        );
     }
 
     #[test]

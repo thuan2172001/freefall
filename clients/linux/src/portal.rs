@@ -80,6 +80,18 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Where the stream's `[0, 0]` is in the points a session uses. A Private
+    /// window stream is its own display, so its origin is `[0, 0]` wherever
+    /// the window sits; a monitor stream starts at its `position`. Absolute
+    /// pointer motion is relative to the stream, so input subtracts this.
+    pub fn origin(&self, private: bool) -> [f64; 2] {
+        if private {
+            [0.0, 0.0]
+        } else {
+            self.position.unwrap_or([0, 0]).map(f64::from)
+        }
+    }
+
     /// `[x, y, w, h]` in logical points, from the stream properties (or the
     /// frame size when the compositor omits the size or reports an empty one).
     pub fn bounds(&self, frame: Option<[u32; 2]>) -> Option<[f64; 4]> {
@@ -347,6 +359,19 @@ mod tests {
             serial: None,
         };
         assert_eq!(monitor.bounds(None), Some([1920.0, 0.0, 2560.0, 1440.0]));
+        assert_eq!(monitor.origin(false), [1920.0, 0.0]);
+        // A window stream that reports where the window sits (KDE does) is
+        // still its own display: pointer points are already window-relative.
+        let moved_window = Stream {
+            node: 42,
+            position: Some([1920, 100]),
+            size: Some([800, 600]),
+            source_type: Some(SOURCE_WINDOW),
+            serial: None,
+        };
+        assert_eq!(moved_window.origin(true), [0.0, 0.0]);
+        assert_eq!(moved_window.origin(false), [1920.0, 100.0]);
+        assert_eq!(Stream::default().origin(false), [0.0, 0.0]);
         let t = TargetBinding { pid: 5, start_time: 6 };
         assert!(
             private_window(&monitor, t, None).is_empty(),

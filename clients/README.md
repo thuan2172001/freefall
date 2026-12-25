@@ -59,7 +59,7 @@ names this flag.
 | Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
 | Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
-| Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
+| Drive mode | XTest (refused while the user holds a modifier; the agent's own held keys do not count) | RemoteDesktop portal; in Private mode pointer points are relative to the picked window |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
 | Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
@@ -112,6 +112,11 @@ replaced by the new one. If the portal refuses a saved token, it is deleted
 and the dialog shows again; a cancelled dialog is not asked again in that
 run. To forget every choice, delete that folder (or revoke it in the
 desktop's settings).
+In drive mode both input backends track the keys and buttons the agent
+holds and let go of them on Esc twice, a takeover, a failed post and exit (a
+held button goes back to where it went down first); `computer.input.nack`
+names what was released, and a hold counts as busy for takeover. With `--private NAME` on X11 the session starts on the monitor
+that shows most of the app's top window, as on Windows.
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions.

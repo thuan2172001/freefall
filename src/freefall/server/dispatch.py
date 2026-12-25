@@ -788,7 +788,12 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, untasked=True):
+        """Run command lines the caller wrote (MCP act, Live act, Insert,
+        Instant) through the gate and the client. `untasked`: no task text
+        stands behind them, so a pixel line on no known element asks when the
+        offline check scores it (gate.assess); Instant passes False, the
+        user's own spoken command at their pointer."""
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
@@ -816,6 +821,9 @@ class SessionBrain(Brain):
         self.table, self._table_for = table, frame.seq
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)
+        # No task text stands behind these lines (gate.assess, `untasked`);
+        # cleared when the batch ends.
+        self.gate.untasked = untasked
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
@@ -839,6 +847,7 @@ class SessionBrain(Brain):
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")
+                self.gate.untasked = False
         return self.confirmed
 
     async def _release_after_stalled_move(self):

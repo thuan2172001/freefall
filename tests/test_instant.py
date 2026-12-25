@@ -609,3 +609,43 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+@pytest.mark.parametrize(
+    "request_text, expected_line, says",
+    [
+        # A public review: "open YouTube" meant the website and got only "no app or folder".
+        (
+            "open YouTube",
+            'open "YouTube"',
+            ["no app or folder is named “YouTube”", "“open example.com”", "so the model plans it"],
+        ),
+        ("open the browser", 'open "browser"', ["is named “browser”"]),
+        # A long name still ends with the whole hint (the error is cut at 300 characters).
+        ("open " + "A" * 60, 'open "' + "A" * 60 + '"', ["so the model plans it"]),
+        # A link or a folder path that did not open keeps the plain message.
+        ("open example.com", 'open "https://example.com"', ["no app or folder by that name"]),
+        ("open ~/Projects", 'open "~/Projects"', ["no app or folder by that name"]),
+    ],
+)
+def test_open_not_found_says_what_to_say_instead_and_still_calls_no_planner(
+    monkeypatch, request_text, expected_line, says
+):
+    as_brain_host(monkeypatch, "macos")
+    net = NoNetwork(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def run():
+        async with client("background", decider="fake") as (ws, s):
+            await send(ws, "input.text.append", text=request_text)
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == expected_line
+            await ack(ws, c, ok=False, error="open_not_found")
+            message = (await until(ws, "error", code="instant"))["message"]
+            assert message.startswith(f"“{request_text}” did not run: ")
+            for words in says:
+                assert words in message, message
+            await asyncio.wait_for(s.job, 3)
+
+    asyncio.run(run())
+    assert net.calls == []

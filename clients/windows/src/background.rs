@@ -230,6 +230,46 @@ mod tests {
         assert!(messages(&ev).unwrap_err().contains("drive mode"));
     }
 
+    /// A modifier is a modifier under every name the brain accepts for it: a
+    /// shortcut is refused in background, never typed as its symbol plus a key.
+    #[test]
+    fn a_modifier_by_another_name_is_still_refused_in_background() {
+        use freefall_client_core::lines::parse;
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        for line in [
+            "press ⌘+a",
+            "press ⌃+a",
+            "press ⌥+a",
+            "press ⇧+a",
+            "press command+a",
+            "press meta+a",
+            "press super+a",
+            "press ctl+a",
+            "press opt+a",
+            "press rightctrl+a",
+            "press rightalt+a",
+            "press rightwin+a",
+        ] {
+            let events = plan(&parse(line).unwrap(), &map).unwrap();
+            let refused = messages(&events).expect_err(line);
+            assert!(refused.contains("modifiers need drive mode"), "{line}: {refused}");
+        }
+        // A plain key by another name is a key message, as under its own name.
+        let events = plan(&parse("press pgdn").unwrap(), &map).unwrap();
+        let key = |msg| Msg::Key { msg, vk: 0x22 };
+        assert_eq!(messages(&events), Ok(vec![key(WM_KEYDOWN), key(WM_KEYUP)]));
+        // A name the brain does not accept is still refused, never typed.
+        for line in ["press nope", "press fn", "press pgdown"] {
+            let events = plan(&parse(line).unwrap(), &map).unwrap();
+            assert!(messages(&events).is_err(), "{line}");
+        }
+    }
+
     #[test]
     fn wheel_deltas_match_drive_mode() {
         let ev = [

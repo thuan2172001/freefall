@@ -25,6 +25,9 @@ use freefall_client_core::owner::{self, Place};
 pub const START_WAIT: Duration = Duration::from_secs(60);
 /// The most brain output lines kept for an error (the last ones).
 const KEEP_LINES: usize = 200;
+/// How long stopping the brain may take: the kill, the wait for it to exit,
+/// and the readers that collect what it printed.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The bundled brain's Python for the client at `exe`:
 /// `<install>\bin\freefall-windows.exe` -> `<install>\brain\python\python.exe`.
@@ -138,11 +141,57 @@ impl StartedBrain {
 
     /// Stop the brain and collect the rest of its output. Safe to repeat.
     fn stop(&mut self) {
+        if let Some(why) = self.stop_within(STOP_WAIT) {
+            eprintln!("freefall: {why}");
+        }
+    }
+
+    /// Stop the brain, waiting at most `wait` in all for it to exit and for
+    /// its output to close. `Some(why)` when something did not stop in time:
+    /// a kill that did not land, or a process the brain started that still
+    /// holds its output open after the brain is gone.
+    ///
+    /// Both waits are real: a brain wedged in the kernel, and a checker the
+    /// brain started that inherited its pipes, outlive the brain itself.
+    /// Waiting for either forever hangs the client on quit, with nothing on
+    /// screen and no way out but closing the terminal.
+    fn stop_within(&mut self, wait: Duration) -> Option<String> {
+        let pid = self.child.id();
         drop(self.child.stdin.take());
         let _ = self.child.kill();
-        let _ = self.child.wait();
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
+        let deadline = Instant::now() + wait;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    return Some(format!(
+                        "the brain (pid {pid}) did not stop within {} s; it may still be running",
+                        wait.as_secs()
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        // A reader ends when its pipe closes. A process the brain started
+        // can keep that pipe open after the brain is gone, so the join gets
+        // the rest of the deadline: the client stops waiting and says so.
+        let readers = std::mem::take(&mut self.readers);
+        if readers.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for reader in readers {
+                let _ = reader.join();
+            }
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => None,
+            Err(_) => Some(format!(
+                "the brain's output was still open {} s after it stopped: a process it started is holding it",
+                wait.as_secs()
+            )),
         }
     }
 
@@ -408,6 +457,66 @@ mod tests {
         assert!(brain.exited().is_none(), "still running");
         drop(brain);
         assert!(!listening(addr), "the brain stopped with the run");
+    }
+
+    /// A stand-in brain that listens and leaves a child holding its output
+    /// open, the way a checker subprocess it started does.
+    #[cfg(unix)]
+    fn with_a_leftover_child(addr: SocketAddr) -> (Command, PathBuf) {
+        let pidfile = std::env::temp_dir().join(format!("freefall-leftover-{}-{}", std::process::id(), addr.port()));
+        let script = format!(
+            "sleep 60 & echo $! > {}; exec python3 -c 'import socket, time; s = socket.socket(); \
+             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {})); \
+             s.listen(); time.sleep(60)'",
+            pidfile.display(),
+            addr.port()
+        );
+        (sh(&script), pidfile)
+    }
+
+    #[cfg(unix)]
+    fn kill_leftover(pidfile: &Path) {
+        let pid = std::fs::read_to_string(pidfile).unwrap_or_default().trim().to_string();
+        if !pid.is_empty() {
+            let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
+        }
+        let _ = std::fs::remove_file(pidfile);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_brain_does_not_wait_for_a_process_it_left_behind() {
+        // The brain's own child inherits its stdout and stderr, so those
+        // pipes stay open after the brain is killed. A client that waits for
+        // the pipes to close never finishes quitting.
+        let addr = free_addr();
+        let (cmd, pidfile) = with_a_leftover_child(addr);
+        let brain = StartedBrain::start(cmd, addr, Duration::from_secs(20)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(brain);
+            let _ = tx.send(());
+        });
+        let dropped = rx.recv_timeout(Duration::from_secs(10));
+        kill_leftover(&pidfile);
+        assert!(
+            dropped.is_ok(),
+            "dropping the brain never returned: a process it started held its output open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_says_when_a_process_the_brain_started_still_holds_its_output() {
+        let addr = free_addr();
+        let (cmd, pidfile) = with_a_leftover_child(addr);
+        let mut brain = StartedBrain::start(cmd, addr, Duration::from_secs(20)).unwrap();
+        let why = brain.stop_within(Duration::from_secs(2));
+        kill_leftover(&pidfile);
+        let why = why.expect("a process still held the brain's output open, so stopping had something to say");
+        assert!(why.contains("output was still open 2 s after it stopped"), "{why}");
+        // Safe to repeat: nothing left to wait for.
+        assert_eq!(brain.stop_within(Duration::from_secs(2)), None);
     }
 
     #[cfg(unix)]

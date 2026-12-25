@@ -134,7 +134,8 @@ def test_every_shipped_speed_file_labels_itself_a_simulator_run(report):
     for p in sorted(report.RUNS.glob("*.json")):
         data = json.loads(p.read_text(encoding="utf-8"))
         assert data["kind"] == "simulator" and data["not_a_real_model_run"] is True, p.name
-        assert data["model"] == ("none" if data["args"].get("replay") else "stub"), p.name
+        no_model = data["args"].get("replay") or data["args"].get("launch")
+        assert data["model"] == ("none" if no_model else "stub"), p.name
         if data["model"] == "stub" and data["planner"] == "fake:scripted":
             assert data["stub_delay_ms"] == float(data["args"]["ttft_ms"]), p.name
     # The push-to-talk run with a fixed stub wait is the one most easily quoted as a model's speed.

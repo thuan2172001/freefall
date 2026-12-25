@@ -281,11 +281,15 @@ def _ping_specs(cfg: Config) -> list[str]:
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
     selected, _ = split_spec(cfg.provider)
-    return [
+    specs = [
         cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
         for vendor, default in DEFAULT_PING_MODELS.items()
         if cfg.api_key(vendor)
     ]
+    # The gateway has no default model. Only ping the one the user selected.
+    if selected == "vercel" and cfg.api_key(selected):
+        specs.append(cfg.provider)
+    return specs
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -715,7 +719,7 @@ LOCAL_STT_START = (
 def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for speech-to-text. Sends no audio."""
     from .audio import local_speech
-    from .audio.stt import LOCAL_VENDOR, language_name, probe_local
+    from .audio.stt import LOCAL_VENDOR, language_name, probe_local, safe_url
 
     vendor, _ = split_spec(cfg.stt)
     lang = f", language {language_name(cfg.stt_language)}" if cfg.stt_language else ", language auto"
@@ -734,7 +738,7 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
         status = "ready" if issue is None else "not ready"
         return f"{cfg.stt}, audio stays on this device: {status}{lang}", issue
     if vendor != LOCAL_VENDOR:
-        where = "sent to " + (cfg.base_url(vendor) or vendor)
+        where = "sent to " + (safe_url(cfg.base_url(vendor)) if cfg.base_url(vendor) else vendor)
         key = _key_vendor(cfg.stt)
         missing = key is not None and cfg.api_key(key) is None
         line = f"{cfg.stt}, audio is {where}{lang}" + (" (key missing)" if missing else "")
@@ -745,8 +749,9 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
                 f"the voice on {THIS_COMPUTER} with a local Whisper server: --stt whisper-local (README: Voice that stays on your Mac)."
             )
         return line, fix
-    base = cfg.base_url_unchecked(LOCAL_VENDOR)
-    status = asyncio.run((probe or probe_local)(base))
+    raw = cfg.base_url_unchecked(LOCAL_VENDOR)
+    status = asyncio.run((probe or probe_local)(raw))
+    base = safe_url(raw)
     line = f"{cfg.stt}, audio stays on {THIS_COMPUTER}: {status}{lang}"
     if status.startswith("answers"):
         return line, None
@@ -1180,7 +1185,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     """Start the voice pipeline; return the first utterance addressed to us
     (possibly a partial, before the user finished speaking)."""
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
-    from .audio.stt import missing_key
+    from .audio.stt import missing_key, setting_detail
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
     from .audio.early import early_enabled
 
@@ -1193,7 +1198,9 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     try:
         stt = make_stt(cfg.stt, cfg)
     except ValueError as exc:  # unknown spec, or a local STT URL that is not loopback
-        raise SystemExit(f"speech-to-text: {exc}") from None
+        # Never the URL's user name, password, query or a key (setting_detail).
+        raw_url = cfg.base_url_unchecked(split_spec(cfg.stt)[0])
+        raise SystemExit(f"speech-to-text: {setting_detail(str(exc), raw_url)}") from None
     if missing_key(stt):
         # Listening without a key turns every utterance into a failure that a
         # live microphone never reports: refuse before recording anything.
@@ -1810,16 +1817,17 @@ def serve_notes(cfg: Config) -> list[str]:
         supplied = set(filter(None, (from_app or "").split(",")))
         where = "from Freefall.app (Keychain)" if src in supplied else "from this environment"
         notes.append(f"model {cfg.provider} uses {src}, {where}")
-    from .audio.stt import LOCAL_VENDOR, LocalURLError, language_name, loopback_url
+    from .audio.stt import LOCAL_VENDOR, LocalURLError, language_name, loopback_url, safe_url, setting_detail
 
     if split_spec(cfg.stt)[0] == LOCAL_VENDOR:
         try:
             notes.append(
-                f"speech-to-text {cfg.stt} at {loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR))}: "
+                f"speech-to-text {cfg.stt} at {safe_url(loopback_url(cfg.base_url_unchecked(LOCAL_VENDOR)))}: "
                 f"audio stays on {THIS_COMPUTER}"
             )
         except LocalURLError as exc:
-            notes.append(f"speech-to-text {cfg.stt} is refused: {exc}")
+            reason = setting_detail(str(exc), cfg.base_url_unchecked(LOCAL_VENDOR))
+            notes.append(f"speech-to-text {cfg.stt} is refused: {reason}")
     if cfg.stt_language:
         notes.append(f"spoken language: {language_name(cfg.stt_language)} ({cfg.stt_language})")
     return notes

@@ -257,7 +257,22 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+# How long Live's close waits for its pumps to finish a send and stop. A
+# backend whose send ignores the cancellation is left behind: holding the
+# session's stop is worse (session.py waits the same brief time for Live tools).
+PUMP_CLOSE_WAIT_S = 2.0
+
+
+def _consume_result(task: asyncio.Task) -> None:
+    """Retrieve a pump's result: its failure is already in metrics.errors, and
+    an unretrieved task exception is noise in brain.log."""
+    if not task.cancelled():
+        task.exception()
+
+
 class LiveAgent:
+    closed = False  # set by close(); a closed agent never starts or runs a tool
+
     def __init__(
         self,
         session,
@@ -338,7 +353,10 @@ class LiveAgent:
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
             t.cancel()
-        await asyncio.gather(*others, return_exceptions=True)
+            t.add_done_callback(_consume_result)
+        if others:
+            # Bounded: a send that never comes back must not hold the stop.
+            await asyncio.wait(others, timeout=PUMP_CLOSE_WAIT_S)
         await self.backend.close()
 
     def cancel_tools(self) -> list[asyncio.Task]:
@@ -360,6 +378,15 @@ class LiveAgent:
             pass
 
     # ------------------------------------------------------------------- pumps
+    async def _send_failed(self, what: str, exc: Exception) -> None:
+        """A backend that cannot take what we send has stopped hearing or
+        seeing the user. Live stops and says why, instead of leaving the pump
+        dead under a Live light: a quiet microphone with Live on reads as the
+        model ignoring you, and nothing in the app can tell the difference."""
+        self.metrics.errors.append(f"{what}: {type(exc).__name__}: {exc}"[:200])
+        if self.s.live is self:
+            await self.s.live_stop(disconnected=True, reason=f"Live stopped: {what} could not be sent")
+
     async def _audio(self) -> None:
         while True:
             pcm = await self.audio_q.get()
@@ -368,7 +395,13 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
-            await self.backend.send_audio(pcm, 24000)
+            try:
+                await self.backend.send_audio(pcm, 24000)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._send_failed("audio", exc)
+                return
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
@@ -424,7 +457,14 @@ class LiveAgent:
             if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
                 send, note = self._crop(f, img, box)
                 self.metrics.crops_sent += 1
-            if await self.backend.send_frame(send, note):
+            try:
+                sent = await self.backend.send_frame(send, note)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._send_failed("screen", exc)
+                return
+            if sent:
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = img
@@ -456,6 +496,12 @@ class LiveAgent:
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
+        if ev.kind == "tool_call" and self.closed:
+            # close() waits only PUMP_CLOSE_WAIT_S for the event pump: one
+            # left behind must never start a tool, so nothing acts after
+            # Live is off.
+            self.trace.append({"t": round(s.clock.now(), 3), "after_close": ev.name})
+            return
         if ev.kind == "tool_call":
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
@@ -581,7 +627,13 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            if self.closed:
+                # Live closed before this call ran: it never acts.
+                result = {"ok": False, "error": "stopped: Live is off"}
+            elif handler:
+                result = await handler(**ev.args)
+            else:
+                result = {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
@@ -707,6 +759,8 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    if self.closed:
+                        return {"ok": False, "done": done, "error": "stopped: Live is off"}
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
@@ -753,6 +807,8 @@ class LiveAgent:
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": [], "error": QUEUED_AFTER_DENY}
+            if self.closed:
+                return {"ok": False, "done": [], "error": "stopped: Live is off"}
             out = await self.s.live_act(ready)
             if any(act_denied(o) for o in out):
                 self.denials += 1

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 
+from .base import MalformedDecision
 from .structured import answers, levels, validate
 
 
@@ -31,17 +32,17 @@ def systemone_questions(questions):
 
 
 def systemone_answers(questions, reply, backend, start):
-    """Answers from a System One reply; ValueError when it is malformed."""
+    """Answers from a System One reply; MalformedDecision when it is malformed."""
     table = reply.get("answers") if isinstance(reply, dict) else None
     if not isinstance(table, dict):
-        raise ValueError("System One reply has no answers object")
+        raise MalformedDecision("System One reply has no answers object")
     rows = []
     for name, row in table.items():
         if not isinstance(row, dict):
-            raise ValueError("Invalid decision answer")
+            raise MalformedDecision("Invalid decision answer")
         if row.get("type") == "noul":
             if "noul" not in row:
-                raise ValueError("Missing noul in decision answer")
+                raise MalformedDecision("Missing noul in decision answer")
             row = {"type": "predicate", "probability": row["noul"]}
         rows.append(dict(row, name=name))
     return answers(questions, rows, backend, start)
@@ -96,7 +97,11 @@ class JevDecider:
                 headers=headers,
             )
             response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+            try:
+                reply = response.json()
+            except ValueError:
+                raise MalformedDecision("System One reply is not JSON") from None
+            return systemone_answers(questions, reply, self.name, start)
 
 
 def create(model, config):

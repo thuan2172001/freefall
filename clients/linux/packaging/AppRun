@@ -83,6 +83,7 @@ case "${1:-}" in
   # Only writes the stop file: no brain is started and no screen is opened
   # (the client binary still needs PipeWire's library to load).
   stop) shift; need_pipewire; exec "$CLIENT" stop "$@" ;;
+  --help|-h) need_pipewire; exec "$CLIENT" "$@" ;;
 esac
 
 need_pipewire

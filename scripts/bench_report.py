@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_speed import pct, replay_table, run_label, table  # noqa: E402
+from bench_speed import launch_table, loop_table, model_calls_table, pct, replay_table, run_label, table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "benchmarks"
@@ -155,6 +155,30 @@ SECTIONS = (
         ),
     ),
     Section(
+        "The agent loop, step by step",
+        "Where the time of a task goes, once the request is in: three fixed tasks on a fuller simulated FixtureApp "
+        "(its search results, opened label and inline Actions menu). `loop-search` types and presses Search in one "
+        "step, `loop-open` searches and then opens the second result, `loop-menu` opens the Actions menu and then "
+        "picks Archive. A step is one planner call and the commands it wrote. The stand-in safety decider says a "
+        "step is done only when the simulated app shows the goal. Per step: **frame age** (the newest frame was "
+        "captured, to the model request), **model** (request to the end of its last command line: the stub's fixed "
+        "wait plus streaming), **action** per command (line written to input posted: the safety gate and any "
+        "decision), **app** per command (input posted to the first changed frame), **verify** (the step's last "
+        "input to the next step's request or the end of the task). Per task: **idle** is the time no model, "
+        "decider or dispatch was running; **cancelled turns** are planner calls started while a step was checked "
+        "and dropped when it checked done; **screenshots per step** counts every image handed to the planner and "
+        "the decider. **capture** and **encode** are the simulated app drawing and JPEG-encoding one frame with "
+        "PIL, not ScreenCaptureKit. Every cell is the median, then the ninetieth percentile.",
+        (Step("speed-loop-baseline", "Baseline", "The loop before any of the latency work."),),
+    ),
+    Section(
+        "Launch to ready",
+        "A fresh brain process each run (`python -m freefall serve`, fake planner and decider, nothing "
+        "hosted, a scratch HOME), to a simulated client that connects as soon as the port answers, opens a session "
+        "and sends its first frame. It leaves out the Mac app's own start and ScreenCaptureKit's first frame.",
+        (Step("launch-baseline", "Baseline", "The brain's start before any of the latency work."),),
+    ),
+    Section(
         "End of speech",
         "Only the energy endpoint (the hands-free path), no brain: every fixture recording plus two harder cases, "
         "fed in the app's chunk size with seeded room noise and a tail of silence. `pause` has a pause inside the "
@@ -187,6 +211,8 @@ def simulator_note(name: str, data: dict) -> str:
     got = {k: data.get(k) for k in want}
     if got != want:
         raise ValueError(f"{name}.json does not label itself as the simulator run it is: {got} != {want}")
+    if data["model"] == "none" and data["args"].get("launch"):
+        return "**Simulator run, no model**: a brain process start and a simulated client's first frame, no task."
     if data["model"] == "none":
         return "**Simulator run, no model**: fixture audio through the energy endpoint only."
     if data["planner"] == "codex-stub":
@@ -203,6 +229,13 @@ def command(args: dict) -> str:
     parts = [".venv/bin/python scripts/bench_speed.py"]
     if args.get("replay"):
         parts.append("--replay")
+    if args.get("launch"):
+        parts.append("--launch")
+        if args.get("runs", 30) != 30:
+            parts.append(f"--runs {args['runs']}")
+        return " ".join(parts)
+    if args.get("loop"):
+        parts.append("--loop")
     if args.get("planner") == "codex-stub":
         parts.append(f"--planner codex-stub --codex-start-ms {str(args['codex_start_ms']).removesuffix('.0')}")
     if args.get("busy_screen"):
@@ -235,7 +268,9 @@ def command(args: dict) -> str:
 
 def settings(data: dict) -> str:
     a = data["args"]
-    unit = "audio" if a.get("replay") else "scenario"
+    if a.get("launch"):
+        return f"{a['runs']} launches. {data['machine']}, {data['date']}."
+    unit = "audio" if a.get("replay") else "task" if a.get("loop") else "scenario"
     line = f"{a['runs']} runs per {unit}, seed {a['seed']}"
     if not a.get("replay"):
         planner = (
@@ -416,6 +451,9 @@ def render(runs_dir: Path = RUNS) -> str:
         "make bench-speed                                   # the speed tables",
         ".venv/bin/python scripts/bench_speed.py --planner codex-stub   # with the Codex planner",
         ".venv/bin/python scripts/bench_speed.py --replay   # end of speech only",
+        ".venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0"
+        "   # the agent loop step by step",
+        ".venv/bin/python scripts/bench_speed.py --launch --runs 20   # launch to ready",
         "```",
         "",
         "Each table below was recorded on the code of its step; rerunning a command measures the code you have. "
@@ -443,7 +481,16 @@ def render(runs_dir: Path = RUNS) -> str:
         lines += ["", f"## {section.title}", "", section.intro]
         for step in section.steps:
             data = load(step.run, runs_dir)
-            render_table = replay_table if data["args"].get("replay") else table
+            a = data["args"]
+            render_table = (
+                replay_table
+                if a.get("replay")
+                else launch_table
+                if a.get("launch")
+                else loop_table
+                if a.get("loop")
+                else table
+            )
             lines += [
                 "",
                 f"### {step.title}",
@@ -456,6 +503,14 @@ def render(runs_dir: Path = RUNS) -> str:
                 "",
                 render_table(data["results"]),
             ]
+            if a.get("loop") and any("model_calls" in r for rs in data["results"].values() for r in rs):
+                lines += [
+                    "",
+                    "The same runs' model calls, as a provider sees them: the share of the previous planner "
+                    "request each one starts with (what a prompt cache can reuse), and images sent again.",
+                    "",
+                    model_calls_table(data["results"]),
+                ]
             if step.vs:
                 diff = changes(step, data, load(step.vs, runs_dir))
                 if diff:

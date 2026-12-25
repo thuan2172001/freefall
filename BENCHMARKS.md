@@ -36,6 +36,8 @@ How long Freefall takes from the moment you stop talking to what you see: feedba
 make bench-speed                                   # the speed tables
 .venv/bin/python scripts/bench_speed.py --planner codex-stub   # with the Codex planner
 .venv/bin/python scripts/bench_speed.py --replay   # end of speech only
+.venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0   # the agent loop step by step
+.venv/bin/python scripts/bench_speed.py --launch --runs 20   # launch to ready
 ```
 
 Each table below was recorded on the code of its step; rerunning a command measures the code you have. The raw runs (every run, every clock) are in [`benchmarks/`](benchmarks/), and this page is rendered from them by `scripts/bench_report.py`: every number here comes from those files.
@@ -281,6 +283,50 @@ The busy-screen code after the change, without the banner.
 
 - `search` frames to model per run: 4.0 before, 4.0 now.
 - `search` done p50: 3044 ms before, 3052 ms now.
+
+## The agent loop, step by step
+
+Where the time of a task goes, once the request is in: three fixed tasks on a fuller simulated FixtureApp (its search results, opened label and inline Actions menu). `loop-search` types and presses Search in one step, `loop-open` searches and then opens the second result, `loop-menu` opens the Actions menu and then picks Archive. A step is one planner call and the commands it wrote. The stand-in safety decider says a step is done only when the simulated app shows the goal. Per step: **frame age** (the newest frame was captured, to the model request), **model** (request to the end of its last command line: the stub's fixed wait plus streaming), **action** per command (line written to input posted: the safety gate and any decision), **app** per command (input posted to the first changed frame), **verify** (the step's last input to the next step's request or the end of the task). Per task: **idle** is the time no model, decider or dispatch was running; **cancelled turns** are planner calls started while a step was checked and dropped when it checked done; **screenshots per step** counts every image handed to the planner and the decider. **capture** and **encode** are the simulated app drawing and JPEG-encoding one frame with PIL, not ScreenCaptureKit. Every cell is the median, then the ninetieth percentile.
+
+### Baseline
+
+The loop before any of the latency work.
+
+**Simulator run, stub model with a fixed 1200 ms wait to its first token: not a real model run.** It measures Freefall's own overhead, not model speed.
+
+`.venv/bin/python scripts/bench_speed.py --loop --runs 20 --stt-ms 0 --jitter 0 --endpoint release:0`: 20 runs per task, seed 1; speech to text 0 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±0%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-25. Raw: [`speed-loop-baseline.json`](benchmarks/speed-loop-baseline.json).
+
+| task | success | steps | cancelled turns | commands | decider calls | screenshots per step | task ms | idle ms | capture ms (frame) | encode ms (frame) | frame age ms (step) | model ms (step) | action ms (command) | app ms (command) | verify ms (step) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| loop-search | 20/20 | 1.0 / 1.0 | 1.0 / 1.0 | 2.0 / 2.0 | 1.0 / 1.0 | 4.0 / 4.0 | 2232 / 2245 | 156 / 159 | 0.8 / 1.6 | 0.9 / 1.3 | 102 / 105 | 1248 / 1250 | 227 / 426 | 155 / 159 | 558 / 569 |
+| loop-open | 20/20 | 2.0 / 2.0 | 1.0 / 1.0 | 3.0 / 3.0 | 2.0 / 2.0 | 3.5 / 3.5 | 4137 / 4141 | 311 / 313 | 0.8 / 1.1 | 0.9 / 1.0 | 102 / 103 | 1236 / 1249 | 424 / 426 | 155 / 155 | 407 / 558 |
+| loop-menu | 20/20 | 2.0 / 2.0 | 1.0 / 1.0 | 2.0 / 2.0 | 2.0 / 2.0 | 3.5 / 3.5 | 4015 / 4038 | 202 / 225 | 1.0 / 4.1 | 1.1 / 3.8 | 256 / 423 | 1226 / 1229 | 426 / 429 | 154 / 161 | 352 / 453 |
+
+The same runs' model calls, as a provider sees them: the share of the previous planner request each one starts with (what a prompt cache can reuse), and images sent again.
+
+| task | planner calls | decider calls | prefix kept (planner call) | system prompt same | images sent | images unique | repeat images | requests with a frame twice |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| loop-search | 2.0 / 2.0 | 2.0 / 2.0 | 0.8 / 0.8 | 40/40 | 4.0 / 4.0 | 2.0 / 2.0 | 2.0 / 2.0 | 0 |
+| loop-open | 3.0 / 3.0 | 4.0 / 4.0 | 0.8 / 0.8 | 60/60 | 7.0 / 7.0 | 3.0 / 3.0 | 4.0 / 4.0 | 0 |
+| loop-menu | 3.0 / 3.0 | 4.0 / 4.0 | 0.8 / 0.8 | 60/60 | 7.0 / 7.0 | 3.0 / 3.0 | 4.0 / 4.0 | 0 |
+
+## Launch to ready
+
+A fresh brain process each run (`python -m freefall serve`, fake planner and decider, nothing hosted, a scratch HOME), to a simulated client that connects as soon as the port answers, opens a session and sends its first frame. It leaves out the Mac app's own start and ScreenCaptureKit's first frame.
+
+### Baseline
+
+The brain's start before any of the latency work.
+
+**Simulator run, no model**: a brain process start and a simulated client's first frame, no task.
+
+`.venv/bin/python scripts/bench_speed.py --launch --runs 20`: 20 launches. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-25. Raw: [`launch-baseline.json`](benchmarks/launch-baseline.json).
+
+| from brain process start | median ms | p90 ms | n |
+|---|---:|---:|---:|
+| brain listening (first WebSocket connect) | 148 | 162 | 20/20 |
+| session created | 156 | 171 | 20/20 |
+| ready: first frame captured, encoded and sent | 158 | 173 | 20/20 |
 
 ## End of speech
 

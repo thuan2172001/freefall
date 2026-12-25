@@ -178,7 +178,7 @@ fn keyboard_and_text_commands_do_not_require_a_frame_mapping() {
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     assert_eq!(r[0]["observed"]["planned"], json!(["unicode 3 chars"]));
     assert_eq!(r[1]["ok"], json!(true), "{r:?}");
-    assert_eq!(r[1]["observed"]["planned"], json!(["key_down win", "key_up win"]));
+    assert_eq!(r[1]["observed"]["planned"], json!(["key_down cmd", "key_up cmd"]));
     assert_eq!(r[2]["ok"], json!(true), "{r:?}");
     assert_eq!(r[2]["observed"]["planned"], json!(["key_down shift"]));
     assert_eq!(r[3]["ok"], json!(true), "{r:?}");

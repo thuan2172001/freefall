@@ -4,15 +4,86 @@
 
 use serde_json::{Map, Value};
 
-use freefall_pycompat::text::{len, round};
+use freefall_pycompat::text::{is_combining, len, round};
 
 use crate::keys::{MODIFIERS, flags_for, key_code};
 use crate::mapping::Mapping;
 
 /// Pixels per scroll "line" in the screenshot space the model sees.
 pub const SCROLL_PX_PER_LINE: f64 = 40.0;
-/// Characters per `unicode` event.
+/// UTF-16 units per `unicode` event: the most
+/// CGEventKeyboardSetUnicodeString takes.
 pub const TYPE_CHUNK: usize = 20;
+
+const JOINER: char = '\u{200D}';
+
+fn joins_previous(c: char) -> bool {
+    c == JOINER || c == '\u{FE0E}' || c == '\u{FE0F}' || ('\u{1F3FB}'..='\u{1F3FF}').contains(&c) || is_combining(c)
+}
+
+fn is_regional(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// `_clusters`: the glyphs the client draws. An accent stays with its
+/// base, an emoji with its joiner, tone or variation selector, and two
+/// regional indicators are one flag.
+fn clusters(text: &[char]) -> Vec<&[char]> {
+    let n = text.len();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && (joins_previous(text[j]) || text[j - 1] == JOINER) {
+            j += 1;
+        }
+        if j == i + 1 && is_regional(text[i]) && i + 1 < n && is_regional(text[i + 1]) {
+            j = i + 2;
+        }
+        out.push(&text[i..j]);
+        i = j;
+    }
+    out
+}
+
+/// `type_chunks`: the chunks one `type` posts, at most `limit` UTF-16 units
+/// each, cut between glyphs. A single glyph longer than the limit is split
+/// at the limit, since it cannot be posted whole either way.
+pub fn type_chunks(text: &str, limit: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = vec![];
+    let mut current = String::new();
+    let mut used = 0;
+    for cluster in clusters(&chars) {
+        let size: usize = cluster.iter().map(|c| c.len_utf16()).sum();
+        if size > limit {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            for &c in cluster {
+                let units = c.len_utf16();
+                if used + units > limit && !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    used = 0;
+                }
+                current.push(c);
+                used += units;
+            }
+            continue;
+        }
+        if used + size > limit && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.extend(cluster);
+        used += size;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
 
 /// One input event (`OSEvent`).
 #[derive(Debug, Clone, PartialEq)]
@@ -283,11 +354,10 @@ pub fn plan_events(
         }
         "type" => {
             let text = a.get("text").and_then(Value::as_str).ok_or(PlanError::Invalid)?;
-            let chars: Vec<char> = text.chars().collect();
-            Ok(chars
-                .chunks(TYPE_CHUNK)
+            Ok(type_chunks(text, TYPE_CHUNK)
+                .into_iter()
                 .map(|c| OsEvent {
-                    text: Some(c.iter().collect()),
+                    text: Some(c),
                     flags: f,
                     ..OsEvent::new("unicode")
                 })
@@ -385,4 +455,62 @@ pub fn release_all(held: &mut HeldState) -> Result<Vec<OsEvent>, PlanError> {
         evs.push(OsEvent::key("key_up", &k, held.flags())?);
     }
     Ok(evs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TYPE_CHUNK, type_chunks};
+
+    const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    const FLAG: &str = "\u{1F1EB}\u{1F1F7}";
+    const THUMB: &str = "\u{1F44D}\u{1F3FD}";
+    const E_ACUTE: &str = "e\u{301}";
+
+    fn units(s: &str) -> usize {
+        s.encode_utf16().count()
+    }
+
+    #[test]
+    fn glyphs_are_never_split_or_dropped_at_a_boundary() {
+        for g in [FAMILY, FLAG, THUMB, E_ACUTE, "\u{6F22}", "\u{2764}\u{FE0F}"] {
+            for k in TYPE_CHUNK - 4..=TYPE_CHUNK {
+                let text = format!("{}{g}{}", "a".repeat(k), "b".repeat(25));
+                let chunks = type_chunks(&text, TYPE_CHUNK);
+                assert_eq!(chunks.concat(), text, "{g:?} at {k}");
+                assert!(chunks.iter().all(|c| units(c) <= TYPE_CHUNK), "{g:?} at {k}");
+                assert_eq!(
+                    chunks.iter().filter(|c| c.contains(g)).count(),
+                    1,
+                    "{g:?} at {k}: {chunks:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn twenty_emoji_fit_the_utf16_limit() {
+        let text = "\u{1F600}".repeat(20);
+        let chunks = type_chunks(&text, TYPE_CHUNK);
+        assert_eq!(chunks, vec!["\u{1F600}".repeat(10), "\u{1F600}".repeat(10)]);
+    }
+
+    #[test]
+    fn ascii_and_cjk_are_cut_every_twenty() {
+        let lens = |s: &str| {
+            type_chunks(s, TYPE_CHUNK)
+                .iter()
+                .map(|c| c.chars().count())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lens(&"a".repeat(45)), vec![20, 20, 5]);
+        assert_eq!(lens(&"\u{6F22}".repeat(44)), vec![20, 20, 4]);
+    }
+
+    #[test]
+    fn one_glyph_longer_than_the_limit_is_split_at_the_limit() {
+        let text = format!("e{}", "\u{301}".repeat(40));
+        let chunks = type_chunks(&text, TYPE_CHUNK);
+        assert_eq!(chunks.concat(), text);
+        assert!(chunks.iter().all(|c| units(c) <= TYPE_CHUNK));
+    }
 }

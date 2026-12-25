@@ -42,6 +42,12 @@ pub fn is_format_char(c: char) -> bool {
     in_ranges(crate::pyclass::FORMAT_RANGES, c)
 }
 
+/// `unicodedata.combining(c) != 0`: a mark with a nonzero canonical
+/// combining class, drawn on the character before it.
+pub fn is_combining(c: char) -> bool {
+    in_ranges(crate::pyclass::COMBINING_RANGES, c)
+}
+
 /// `s.isprintable()` (true for the empty string).
 pub fn is_printable(s: &str) -> bool {
     s.chars().all(is_printable_char)

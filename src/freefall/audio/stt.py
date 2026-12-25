@@ -33,6 +33,7 @@ import httpx
 from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
 from ..providers._http import _safe_error_text, client
+from ..redact import redact
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -255,6 +256,39 @@ def loopback_url(url: str) -> str:
     return str(u).rstrip("/")
 
 
+def safe_url(url: str) -> str:
+    """`url` as scheme://host:port/path: no user name, password, query or
+    fragment, any of which can hold a credential. "(URL hidden)" when it
+    does not parse into a host."""
+    try:
+        u = httpx.URL(url)
+        if not u.host:
+            raise ValueError(url)
+        port = f":{u.port}" if u.port else ""
+        host = f"[{u.host}]" if ":" in u.host else u.host
+        return f"{u.scheme}://{host}{port}{u.path.rstrip('/')}"
+    except Exception:
+        return "(URL hidden)"
+
+
+def _credential_free(match: re.Match[str]) -> str:
+    """A URL found in a reason: reduced to safe_url when it has a user name,
+    query or fragment; kept as written otherwise (a placeholder such as
+    http://127.0.0.1:PORT/v1 does not parse, and holds nothing to hide)."""
+    url = match.group(0)
+    return safe_url(url) if any(c in url for c in "@?#") else url
+
+
+def setting_detail(detail: str, raw_url: str) -> str:
+    """A refused speech setting's reason, safe for brain.log and last_error:
+    the configured URL (quoted or not) and any other URL in it reduced to
+    safe_url, then configured keys and token shapes redacted."""
+    if raw_url:
+        detail = detail.replace(repr(raw_url), repr(safe_url(raw_url))).replace(raw_url, safe_url(raw_url))
+    detail = re.sub(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>]+", _credential_free, detail)
+    return redact(detail)
+
+
 class LocalWhisper(OpenAITranscription):
     """OpenAI-compatible transcription on a Whisper server bound to loopback.
 
@@ -326,19 +360,20 @@ async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
     try:
         base = loopback_url(base_url)
     except LocalURLError as exc:
-        return f"REFUSED: {exc}"
+        return f"REFUSED: {setting_detail(str(exc), base_url)}"
+    shown = safe_url(base)
     origin = str(httpx.URL(base).copy_with(path="/", query=None, fragment=None))
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout_s) as c:
         for url in (f"{base}/models", origin):
             try:
                 r = await c.get(url)
             except httpx.TransportError:
-                return f"not running ({base})"
+                return f"not running ({shown})"
             if r.is_redirect:
-                return f"REFUSED: {url} redirects elsewhere"
+                return f"REFUSED: {safe_url(url)} redirects elsewhere"
             if r.status_code < 400:
-                return f"answers at {base}"
-    return f"answers at {base} (HTTP {r.status_code} on GET; transcription not checked)"
+                return f"answers at {shown}"
+    return f"answers at {shown} (HTTP {r.status_code} on GET; transcription not checked)"
 
 
 class AudioTooLong(RuntimeError):

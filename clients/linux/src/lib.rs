@@ -406,7 +406,7 @@ mod linux {
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
+                    Box::new(portal_dbus::RemoteInput::new(session, target.is_some()))
                 } else {
                     Box::new(input::ElementsOnly)
                 };

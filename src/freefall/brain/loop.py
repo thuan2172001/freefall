@@ -40,6 +40,7 @@ from ..commands import (
     element_name,
     element_names,
     element_describe,
+    element_text,
     parse_line,
     quote,
 )
@@ -143,6 +144,17 @@ RETARGET_POLL_S = 0.05
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+# One reply that writes the same pointer action again and again (a small
+# model stuck on "click the Text tool": 115 clicks in 16 s in a public
+# review). A copy is skipped, with the rest of the turn, once SAME_LINE_LIMIT
+# copies in a row ran and the screen showed no change for SAME_LINE_QUIET_S:
+# a stepper's "+" keeps changing the screen, and a fast burst is over before
+# a frame could show it. Keys and typing are left out: their effect can be
+# invisible (a masked password field, an app behind the front window in
+# Background mode), so a burst of Backspace there is never cut short.
+SAME_LINE_LIMIT = 8
+SAME_LINE_QUIET_S = 1.0
+SAME_LINE_VERBS = frozenset({"click", "double", "drag", "scroll", "open", "el_press"})
 # Told after an app opened in Background mode (the client said `open: app`).
 BACKGROUND_OPENED = (
     "{line} ran. In Background mode the app opens but stays behind the window in front, so the screenshot "
@@ -456,6 +468,26 @@ SEND_TASK = re.compile(
     re.IGNORECASE,
 )
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
+# An email's fields (public #2989): a plain Return there accepts a recipient,
+# moves on from the subject or starts a new line, and sends nothing; the mail
+# goes with Send or a chord (Cmd+Return, Ctrl+Return, Mail's Cmd+Shift+D,
+# Outlook's Alt+S). Never in a chat app, where Return sends. See
+# `Brain._in_mail_field`.
+MAIL_APPS = re.compile(
+    r"\b(?:mail|outlook|olk|thunderbird|spark|superhuman|mimestream|airmail|mailspring)\b", re.IGNORECASE
+)
+# Mail apps with no chat or comment box that is an unnamed text area
+# (Thunderbird has a chat tab): there an unnamed multi-line area is the body.
+MAIL_ONLY_APPS = re.compile(r"\b(?:mail|outlook|olk|superhuman|mimestream|airmail|mailspring)\b", re.IGNORECASE)
+# A field's whole shown name: the body or the recipients ("Message Body" and
+# "To recipients" in Gmail, "Message body" in Outlook on the web).
+MAIL_FIELD_NAME = re.compile(
+    r"^\W*(?:(?:message |mail |e-?mail )?body|to|cc|bcc|(?:to )?recipients?)\W*$", re.IGNORECASE
+)
+# Also in a mail app (in a browser, Return in a subject can submit a form).
+MAIL_APP_FIELD_NAME = re.compile(r"^\W*subject\W*$", re.IGNORECASE)
+MULTILINE_ROLES = frozenset({"AXTextArea", "AXWebArea", "document", "Document"})
+SHOWN_NAME_KEYS = ("title", "label", "placeholder")
 SEARCH_FIELD = re.compile(r"search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
 # A field for writing a message: Return there may send it, in any app.
 MESSAGE_FIELD = re.compile(r"\b(messag\w*|repl(?:y|ies)|compos\w*|comments?|post)\b", re.IGNORECASE)
@@ -755,6 +787,10 @@ class Brain:
         self.ax_chain = ax_chain
         self.user_idle = user_idle
         self.confirmed: list[str] = []
+        # The planner's copy of an element line in `confirmed`, by index, with
+        # the element it acted on (`_note_element`). Only the planner prompt
+        # reads it: the safety checker's context keeps the bare lines.
+        self._confirmed_named: dict[int, str] = {}
         self.feedback: list[str] = []
         self.transcript: list[str] = []
         self.hints: list[str] = []
@@ -823,6 +859,16 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        # The same pointer action written again and again in one reply: the
+        # line, copies run since the screen last changed, the ring's change
+        # count and the time at that point, and the lines skipped this turn
+        # (SAME_LINE_LIMIT).
+        self._same_line: str | None = None
+        self._same_count = 0
+        self._same_changes: int | None = None
+        self._same_since = 0.0
+        self._same_skipped: list[str] = []
+        self._repeat_tail: str | None = None  # the line the turn repeat guard skipped last, this turn
         self._prev_done = False  # the last turn that acted also wrote done (and was refused)
         self._turn_typed = False  # this turn has a type line among its actions (type, write, type #N)
         self._turn_submits = False  # this turn's last typing was submitted with Return (an installer's "y")
@@ -1191,6 +1237,28 @@ class Brain:
             if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
         return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+
+    def _note_element(self, cmd: Command, status: str) -> None:
+        """Add a line to `confirmed` as written, with its status. An element
+        line also gets a planner copy that names its element
+        (`press #5 on button "All Clear" (ok)`): the numbers belong to one
+        turn's table and can name other elements in the next (Calculator
+        renumbers its keys as digits are typed, public #2294), so a number
+        alone made the model think it had pressed the wrong keys. The name is
+        untrusted app text, quoted and capped as in the table; the safety
+        checker never sees this copy."""
+        self.confirmed.append(f"{cmd.as_written} ({status})")
+        if what := element_text(cmd):
+            self._confirmed_named[len(self.confirmed) - 1] = f"{cmd.as_written} on {what} ({status})"
+
+    def _planner_history(self, last: int = 12) -> list[str]:
+        """The last `confirmed` lines as the planner prompt shows them."""
+        start = max(0, len(self.confirmed) - last)
+        return [self._confirmed_named.get(i, c) for i, c in enumerate(self.confirmed[start:], start)]
+
+    def _names_in_history(self, last: int = 12) -> bool:
+        """Does that history name any element (app text the prompt marks as untrusted)?"""
+        return any(i in self._confirmed_named for i in range(max(0, len(self.confirmed) - last), len(self.confirmed)))
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -1769,11 +1837,38 @@ class Brain:
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
             self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
-            self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
+            self._repeat_tail = cmd.as_written
+            self._note_element(cmd, "skipped: the same action already ran in the last two turns")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if not self._releasing and cmd.verb in SAME_LINE_VERBS and self._same_line_stuck(cmd):
+            # The lines after it were planned for a screen these copies were
+            # meant to reach (the Return after a burst of clicks): the rest
+            # of the turn is refused, as after any refused line.
+            first = not self._refused_turn
+            self._refused_turn = True
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "repeated action"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["repeat_skipped"] = True
+            self._same_skipped.append(cmd.as_written)
+            self._note_element(
+                cmd,
+                f"skipped: it already ran {SAME_LINE_LIMIT} times in a row in this reply "
+                "and the screen did not change; the rest of the reply was skipped",
+            )
+            self.print(f"  SKIPPED {cmd.raw}: the same line again, no change on screen")
+            self._log("same_line_skipped", line=cmd.raw, turn=self._turn_no)
+            self._finish_timing(timing)
+            if first:
+                await self._release_held_keys(timing, frame)
+            return
+        self._repeat_tail = None
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -1858,7 +1953,7 @@ class Brain:
                 )
                 self._log("resend_refused", line=cmd.verb, turn=self._turn_no)
             timing.dispatched_t = self.clock.now()
-            self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
+            self._note_element(cmd, f"denied: {verdict.reason}")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             lets_go = cmd.verb == "release" and (
@@ -2003,7 +2098,7 @@ class Brain:
             status = "ok, simulated"
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
-        self.confirmed.append(f"{cmd.as_written} ({status})")
+        self._note_element(cmd, status)
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
@@ -2320,7 +2415,8 @@ class Brain:
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
-            confirmed=self.confirmed,
+            confirmed=self._planner_history(),
+            confirmed_names=self._names_in_history(),
             feedback=self.feedback,
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
@@ -2583,7 +2679,33 @@ class Brain:
             self._turn_submits = has_line_break(text) or "\t" in text or "\x19" in text
         elif self._turn_typed and cmd.verb == "press" and (RETURN_KEYS | {"tab"}) & set(cmd.args.get("keys", ())):
             self._turn_submits = True
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        if self._repeat_streak < 1:
+            return False
+        # One more copy of the line skipped just before it is part of the same
+        # third attempt, even past the end of the last turn's actions: with the
+        # in-reply cap (SAME_LINE_LIMIT) the last turn recorded only the copies
+        # up to the cap, and the copies after them must not run a new batch.
+        return self._turn_actions == self._prev_actions[: i + 1] or self._repeat_tail == cmd.as_written
+
+    def _same_line_stuck(self, cmd: Command) -> bool:
+        """True when `cmd` is one more copy of the action line this reply has
+        run SAME_LINE_LIMIT times in a row while the screen showed no change
+        for SAME_LINE_QUIET_S. A different action line starts a new count; a
+        changed frame resets it, so a click that keeps changing the screen (a
+        stepper's "+", a game move) runs every time. Dry run and Guide act on
+        nothing, and routine steps and instant commands (no model turn) are
+        not a model repeating itself, so they never skip here."""
+        if self.cfg.dry_run or self.cfg.guide or self._turn_no < 1:
+            return False
+        changes = getattr(self.ring, "changes", None)
+        now = self.clock.now()
+        if cmd.as_written != self._same_line or changes != self._same_changes:
+            self._same_line, self._same_changes, self._same_since = cmd.as_written, changes, now
+            self._same_count = 0
+        if self._same_count >= SAME_LINE_LIMIT and now - self._same_since >= SAME_LINE_QUIET_S:
+            return True
+        self._same_count += 1
+        return False
 
     def _repeats_typing(self) -> bool:
         """This turn types exactly what the last turn that acted typed, with
@@ -2725,6 +2847,8 @@ class Brain:
                 and self._opener_seen(fields)
             ):
                 return False  # a plain Return in the app search or an address bar opens an app or a page
+            if not chord and self._in_mail_field(fields):
+                return False  # a plain Return in an email's fields sends nothing
             if self._chat_context():
                 return True
             return bool(before.strip()) and any(is_message_field(f) for f in fields)
@@ -2734,7 +2858,59 @@ class Brain:
             if any(SEND_TARGET.search(n) for n in names):
                 return True
             return not names and bool(self._typed_since_click.strip()) and self._chat_context()
+        if v == "press":
+            return self._mail_send_shortcut(a.get("keys", []))
         return False
+
+    def _mail_apps(self) -> list[str]:
+        """The app names the brain knows here (notes app, app in front)."""
+        return [a.strip() for a in (self.notes_app(), self.frontmost_app()) if isinstance(a, str) and a.strip()]
+
+    def _in_mail_field(self, fields: list[dict]) -> bool:
+        """Is every focused field one of an email's, where a plain Return
+        sends nothing (public #2989)? Never while a chat app is known here.
+        A field whose whole shown name (title, label, placeholder) is the body
+        or the recipients, in any app (Gmail in a browser). In a mail app also
+        the subject, and an unnamed multi-line area (the body) in a mail app
+        with no chat tab. A field named for a message ("Comment", "Reply")
+        still counts. Fails closed: no field, or any error, is no, so the
+        Return still counts as a send."""
+        try:
+            if not fields or not all(isinstance(f, dict) for f in fields):
+                return False
+            apps = self._mail_apps()
+            known = [*apps, *([self._opened] if isinstance(self._opened, str) else [])]
+            if any(CHAT_APPS.search(MAIL_APPS.sub("", a)) for a in known):
+                return False  # a chat app (in front, noted or just opened), or one with mail in its name
+            in_mail = bool(apps) and all(MAIL_APPS.search(a) for a in apps)
+            mail_only = bool(apps) and all(MAIL_ONLY_APPS.search(a) for a in apps)
+
+            def email_field(f: dict) -> bool:
+                names = [v.strip() for k in SHOWN_NAME_KEYS if isinstance(v := f.get(k), str) and v.strip()]
+                if names and all(MAIL_FIELD_NAME.search(n) for n in names):
+                    return True
+                if not in_mail or is_message_field(f):
+                    return False
+                if names:
+                    return all(MAIL_APP_FIELD_NAME.search(n) for n in names)
+                return mail_only and str(f.get("role") or "") in MULTILINE_ROLES
+
+            return all(email_field(f) for f in fields)
+        except Exception:
+            return False
+
+    def _mail_send_shortcut(self, keys: list[str]) -> bool:
+        """A send chord the gate knows (Mail's Cmd+Shift+D, Outlook's Alt+S),
+        pressed while a mail app is in front, counts as a send there. Return
+        chords count already. Any error is no: other lines still count."""
+        try:
+            pressed = chord_keys(keys) | chord_keys(self.gate.held)
+            if "return" in pressed or pressed not in getattr(self.gate, "send_combos", ()):
+                return False
+            apps = self._mail_apps()
+            return bool(apps) and all(MAIL_APPS.search(a) for a in apps)
+        except Exception:
+            return False
 
     def _note_typed(self, cmd: Command, focused: list[dict], sent: bool) -> None:
         """Keep the text typed since the last Return and since the last click,
@@ -3283,6 +3459,10 @@ class Brain:
                 if ended is not None:
                     result.status, result.summary, result.error = ended
                     break
+                # Check again from the top: Esc twice (or the time limit)
+                # while the user was busy ends the run here, before a new turn
+                # sends the screen to the model or to the step_done check.
+                continue
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -3308,6 +3488,14 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            for line in self._same_skipped:
+                self.feedback.append(
+                    f"Your last reply wrote {line} again and again. It ran {SAME_LINE_LIMIT} times in a row "
+                    "with no change on screen, so the next copy and the rest of that reply were skipped. Look "
+                    "at the screen and do something different, or say what is blocking you."
+                )
+            self._same_line, self._same_count, self._same_changes, self._same_skipped = None, 0, None, []
+            self._repeat_tail = None
             self._turn_typed = self._turn_submits = False
             self._turn_no = turn
             # Lines planned in an earlier turn that never ran (a stop, a
@@ -3330,13 +3518,23 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                done = p is not None and p >= self.cfg.early_done_threshold
+                timed_out = self.clock.now() - start > self.cfg.max_seconds
+                if self.killswitch.stopped or done or timed_out:
+                    # The turn's lines are still held: drop them unrun.
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                    if self.killswitch.stopped:
+                        # Esc twice while step_done judged the frame: stopped,
+                        # never done, whatever the answer.
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    elif done:
+                        self._log("early_done", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                    else:
+                        result.status = "timeout"  # the limit passed during the check
                     turn -= 1  # that planner turn was abandoned before it acted
                     break
                 self._hold.set()
@@ -3458,7 +3656,11 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                no_change = (self.cfg.verify_done or acted) and await self._settle()
+                if self.killswitch.stopped:  # Esc twice while the screen settled
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
+                if no_change:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -3479,6 +3681,9 @@ class Brain:
                 # Dry-run ends as done without a verdict, so it has nothing to gain.
                 retry_until = None if self.cfg.dry_run else start + self.cfg.max_seconds
                 p = await self._verify_done(summary, retry_until) if self.cfg.verify_done else None
+                if self.killswitch.stopped:  # Esc twice during the step_done check: not done
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
                 result.verified_p = p
                 if p is None and self.killswitch.stopped:  # a stop while waiting to ask again
                     result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

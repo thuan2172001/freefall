@@ -1,0 +1,596 @@
+{
+ "about": "One row per part of the agent loop: its harness, the v0.3.1 numbers and the rival approaches. Workers add p50_ms, p95_ms, accuracy, command and commit for each approach they measure, then set winner. Simulator numbers with a stub model, not model speed (see the baseline file's labels).",
+ "baseline_file": "benchmarks/latency/v0.3.1.json",
+ "parts": [
+  {
+   "part": "hotkey-overlay",
+   "metric": "hotkey press to overlay shown",
+   "command": "no host harness: suite macOS VM (app window and key press)",
+   "baseline": {},
+   "approaches": [
+    {
+     "name": "current: Carbon hotkey, then the overlay shows its listening state",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null,
+     "numbers": {},
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part hotkey-overlay)"
+    },
+    {
+     "name": "overlay panel created at launch and kept ordered in, only its content changes on the press",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "key-down handled on the event tap thread, UI update posted at once",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-hotkey-overlay.md"
+  },
+  {
+   "part": "launch-ready",
+   "metric": "brain process start to first frame sent",
+   "command": "python3 scripts/latency_bench.py --part launch-ready",
+   "baseline": {
+    "launch_ready_ms": {
+     "p50": 152.2,
+     "p95": 167.0,
+     "n": 20
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: python -m freefall serve",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 152.2,
+     "p95_ms": 167.0,
+     "accuracy": "60/60",
+     "numbers": {
+      "launch_ready_ms": {
+       "p50": 152.2,
+       "p95": 167.0,
+       "n": 20
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part launch-ready)"
+    },
+    {
+     "name": "lazy imports: heavy modules load on first use, not at start",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "event-driven app launch wait: end on the target app's first window",
+     "source": "OSS L30",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-launch-ready.md"
+  },
+  {
+   "part": "capture",
+   "metric": "per frame capture and encode; screenshots to models per step",
+   "command": "python3 scripts/latency_bench.py --part capture",
+   "baseline": {
+    "capture_ms": {
+     "p50": 0.8,
+     "p95": 1.4,
+     "n": 360
+    },
+    "encode_ms": {
+     "p50": 0.9,
+     "p95": 1.0,
+     "n": 360
+    },
+    "screenshots_per_step": {
+     "p50": 3.5,
+     "p95": 4.0,
+     "n": 60
+    },
+    "repeat_images_per_task": {
+     "p50": 4.0,
+     "p95": 4.0,
+     "n": 60
+    },
+    "requests_with_a_frame_twice": {
+     "p50": 0.0,
+     "p95": 0.0,
+     "n": 60
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: change-gated stream, 1280 px edge, JPEG 0.7",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 0.8,
+     "p95_ms": 1.4,
+     "accuracy": "60/60",
+     "numbers": {
+      "capture_ms": {
+       "p50": 0.8,
+       "p95": 1.4,
+       "n": 360
+      },
+      "encode_ms": {
+       "p50": 0.9,
+       "p95": 1.0,
+       "n": 360
+      },
+      "screenshots_per_step": {
+       "p50": 3.5,
+       "p95": 4.0,
+       "n": 60
+      },
+      "repeat_images_per_task": {
+       "p50": 4.0,
+       "p95": 4.0,
+       "n": 60
+      },
+      "requests_with_a_frame_twice": {
+       "p50": 0.0,
+       "p95": 0.0,
+       "n": 60
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part capture)"
+    },
+    {
+     "name": "text 'screen unchanged since step N' instead of an image; never one frame twice (top 10 #4)",
+     "source": "OSS L11+L12",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "step_done sees a downscaled crop of the changed area",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "two-stage change check: byte hash, thumbnail score, structural score",
+     "source": "OSS L13",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-capture.md"
+  },
+  {
+   "part": "perception",
+   "metric": "frame age at the model request (waiting for the element table)",
+   "command": "python3 scripts/latency_bench.py --part perception",
+   "baseline": {
+    "frame_age_ms": {
+     "p50": 101.8,
+     "p95": 423.3,
+     "n": 100
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: per-attribute AX reads; request waits up to 300 ms for the frame's table",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 101.8,
+     "p95_ms": 423.3,
+     "accuracy": "60/60",
+     "numbers": {
+      "frame_age_ms": {
+       "p50": 101.8,
+       "p95": 423.3,
+       "n": 100
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part perception)"
+    },
+    {
+     "name": "one batched AX call per node with scalar fallback (top 10 #2)",
+     "source": "OSS L1+L2",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "element table deltas; actionable rows first under a byte budget (top 10 #5)",
+     "source": "OSS L3+L5",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "element table sent in the same message as its frame",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-perception.md"
+  },
+  {
+   "part": "planner-prompt",
+   "metric": "planner accuracy and first-token time with the real system prompt on fixture frames",
+   "command": "no host harness: the suite macOS VM with a real small model, or text-only prompts on the host (no frames, no element tables from any screen)",
+   "baseline": {},
+   "approaches": [
+    {
+     "name": "current: brain/prompt.py system prompt",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null,
+     "numbers": {},
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part planner-prompt)"
+    },
+    {
+     "name": "compact prompt and short receipts; tree first, picture only for visual targets (top 10 #6)",
+     "source": "OSS L17+L18",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-planner-prompt.md"
+  },
+  {
+   "part": "model-call",
+   "metric": "model request to its last command line",
+   "command": "python3 scripts/latency_bench.py --part model-call",
+   "baseline": {
+    "model_ms": {
+     "p50": 506.6,
+     "p95": 530.2,
+     "n": 100
+    },
+    "prompt_prefix_kept": {
+     "p50": 0.8,
+     "p95": 0.8,
+     "n": 100
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: pooled client for most routes, none for OpenAI Responses and Jev",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 506.6,
+     "p95_ms": 530.2,
+     "accuracy": "60/60",
+     "numbers": {
+      "model_ms": {
+       "p50": 506.6,
+       "p95": 530.2,
+       "n": 100
+      },
+      "prompt_prefix_kept": {
+       "p50": 0.8,
+       "p95": 0.8,
+       "n": 100
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part model-call)"
+    },
+    {
+     "name": "cache-stable history prefix; Anthropic cache breakpoints (top 10 #1)",
+     "source": "OSS L9+L10",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "pooled client for OpenAI Responses and Jev, warmed at session open",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "local plan cache for repeated tasks, self-heal on a miss (top 10 #9)",
+     "source": "OSS L19",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-model-call.md"
+  },
+  {
+   "part": "action",
+   "metric": "command line to input posted (gate, decision); input to changed frame",
+   "command": "python3 scripts/latency_bench.py --part action",
+   "baseline": {
+    "action_ms": {
+     "p50": 201.2,
+     "p95": 204.1,
+     "n": 140
+    },
+    "app_ms": {
+     "p50": 154.6,
+     "p95": 155.6,
+     "n": 140
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: gate, then a hosted risk decision before most presses",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 201.2,
+     "p95_ms": 204.1,
+     "accuracy": "60/60",
+     "numbers": {
+      "action_ms": {
+       "p50": 201.2,
+       "p95": 204.1,
+       "n": 140
+      },
+      "app_ms": {
+       "p50": 154.6,
+       "p95": 155.6,
+       "n": 140
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part action)"
+    },
+    {
+     "name": "fixed-sleep audit, overlay never blocks input, smaller batch gap (top 10 #8)",
+     "source": "OSS L22+L21+L23",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "risk decision started while the line is still streaming; same answers, earlier",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "short settle for intermediate batch steps, full wait only on the last (top 10 #3)",
+     "source": "OSS L6",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-action.md"
+  },
+  {
+   "part": "verify",
+   "metric": "last input of a step to the next request or the end",
+   "command": "python3 scripts/latency_bench.py --part verify",
+   "baseline": {
+    "verify_ms": {
+     "p50": 333.0,
+     "p95": 335.0,
+     "n": 100
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: changed frame, element table, then a hosted step_done decision",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 333.0,
+     "p95_ms": 335.0,
+     "accuracy": "60/60",
+     "numbers": {
+      "verify_ms": {
+       "p50": 333.0,
+       "p95": 335.0,
+       "n": 100
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part verify)"
+    },
+    {
+     "name": "compare once after the action, report late windows on the next result (top 10 #3)",
+     "source": "OSS L7+L6",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "table-first verify: skip step_done when the table proves the claimed change",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "settle rule from SCStream dirty rects and focus change, 350 ms cap (top 10 #10)",
+     "source": "OSS L8",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-verify.md"
+  },
+  {
+   "part": "loop-control",
+   "metric": "per step and idle time per task",
+   "command": "python3 scripts/latency_bench.py --part loop-control",
+   "baseline": {
+    "step_ms": {
+     "p50": 1040.1,
+     "p95": 1065.1,
+     "n": 100
+    },
+    "idle_ms": {
+     "p50": 309.1,
+     "p95": 314.3,
+     "n": 60
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: a third identical batch is refused",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 1040.1,
+     "p95_ms": 1065.1,
+     "accuracy": "60/60",
+     "numbers": {
+      "step_ms": {
+       "p50": 1040.1,
+       "p95": 1065.1,
+       "n": 100
+      },
+      "idle_ms": {
+       "p50": 309.1,
+       "p95": 314.3,
+       "n": 60
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part loop-control)"
+    },
+    {
+     "name": "soft loop detector, no-progress abstain, failing batches counted (top 10 #7; L16 starts with --loop --scenario loop-fail)",
+     "source": "OSS L14+L15+L16",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "next planner request fired when the changed frame and its table arrive",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "wait #N / until lines so one call spans a predictable change",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-loop-control.md"
+  },
+  {
+   "part": "answer-card",
+   "metric": "end of the request to the written answer",
+   "command": "python3 scripts/latency_bench.py --part answer-card",
+   "baseline": {},
+   "approaches": [
+    {
+     "name": "current: the card shows a say line once it is complete",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null,
+     "numbers": {},
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part answer-card)"
+    },
+    {
+     "name": "the card fills in as the say line streams (same card, earlier words)",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-answer-card.md"
+  },
+  {
+   "part": "first-action",
+   "metric": "end of the request to the first input acknowledged (a path that need not wait for the planner)",
+   "command": "python3 scripts/latency_bench.py --part first-action",
+   "baseline": {
+    "first_action_ms": {
+     "p50": 531.0,
+     "p95": 710.0,
+     "n": 60
+    }
+   },
+   "approaches": [
+    {
+     "name": "current: the first action waits for the planner's first command line",
+     "source": "ours",
+     "commit": "c1aa77411d52274ff4480726682ba4e5be69cb35",
+     "ref": "v0.3.1",
+     "p50_ms": 531.0,
+     "p95_ms": 710.0,
+     "accuracy": "60/60",
+     "numbers": {
+      "first_action_ms": {
+       "p50": 531.0,
+       "p95": 710.0,
+       "n": 60
+      }
+     },
+     "command": "python3 scripts/latency_bench.py --baseline v0.3.1 (part first-action)"
+    },
+    {
+     "name": "local instant commands (scroll, keys, known shortcuts) without a model",
+     "source": "ours",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    },
+    {
+     "name": "decision-model chooser for one-target commands: one Choice over table candidates",
+     "source": "OSS L20",
+     "p50_ms": null,
+     "p95_ms": null,
+     "accuracy": null
+    }
+   ],
+   "winner": null,
+   "pr": null,
+   "spec": "part-first-action.md"
+  }
+ ]
+}

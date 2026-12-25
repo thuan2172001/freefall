@@ -1447,4 +1447,91 @@ mod tests {
             ]
         );
     }
+
+    /// A `press` line the brain accepted and sent on as the model wrote it is
+    /// posted as the key the brain read, with the extended flag that key needs.
+    #[test]
+    fn key_names_the_brain_accepts_are_pressed_as_that_key() {
+        use freefall_client_core::lines::{Line, parse};
+        use freefall_client_core::plan::{Mapping, plan};
+
+        let map = Mapping {
+            region: [0.0, 0.0, 100.0, 100.0],
+            frame: [100, 100],
+        };
+        const EXT: u32 = KEYEVENTF_EXTENDEDKEY;
+        for (name, vk, extended) in [
+            ("pgup", 0x21, EXT),
+            ("page_up", 0x21, EXT),
+            ("pgdn", 0x22, EXT),
+            ("page_down", 0x22, EXT),
+            ("del", 0x2E, EXT),
+            ("bksp", 0x08, 0),
+            ("ret", 0x0D, 0),
+            ("spacebar", 0x20, 0),
+            ("arrowleft", 0x25, EXT),
+            ("arrowup", 0x26, EXT),
+            ("arrowright", 0x27, EXT),
+            ("arrowdown", 0x28, EXT),
+            ("enter", 0x0D, 0),
+            ("esc", 0x1B, 0),
+            ("command", 0x5B, EXT),
+            ("meta", 0x5B, EXT),
+            ("super", 0x5B, EXT),
+            ("win", 0x5B, EXT),
+            ("alt", 0xA4, 0),
+            ("opt", 0xA4, 0),
+            ("ctrl", 0xA2, 0),
+            ("ctl", 0xA2, 0),
+            ("rightctrl", 0xA3, EXT),
+            ("rightalt", 0xA5, EXT),
+            ("rightwin", 0x5C, EXT),
+            ("⌘", 0x5B, EXT),
+            ("⌥", 0xA4, 0),
+            ("⌃", 0xA2, 0),
+            ("⇧", 0xA0, 0),
+            ("↩", 0x0D, 0),
+        ] {
+            let events = plan(&parse(&format!("press {name}")).unwrap(), &map).unwrap();
+            let key = |flags| Record::Key { vk, scan: 0, flags };
+            assert_eq!(
+                records(&events, [0, 0, 1920, 1080]),
+                Ok(vec![key(extended), key(extended | KEYEVENTF_KEYUP)]),
+                "press {name}"
+            );
+        }
+        // Punctuation by name is the same layout key as the character itself.
+        for (name, c) in [
+            ("minus", '-'),
+            ("plus", '+'),
+            ("equal", '='),
+            ("equals", '='),
+            ("comma", ','),
+            ("period", '.'),
+            ("slash", '/'),
+            ("backslash", '\\'),
+            ("semicolon", ';'),
+            ("quote", '\''),
+            ("backtick", '`'),
+            ("grave", '`'),
+        ] {
+            let Line::Press { keys } = parse(&format!("press {name}")).unwrap() else {
+                panic!("press {name}")
+            };
+            assert_eq!(keys.len(), 1, "press {name}");
+            assert_eq!(virtual_key(&keys[0]), Ok(Vk::NeedsLayout(c)), "press {name}");
+        }
+        // A name the brain does not accept is still refused, never typed.
+        for line in [
+            "press nope",
+            "press fn",
+            "press ctrl+nope",
+            "press pgdown",
+            "hold hyper",
+        ] {
+            let events = plan(&parse(line).unwrap(), &map).unwrap();
+            let refused = records(&events, [0, 0, 1920, 1080]).expect_err(line);
+            assert!(refused.contains("unsupported Windows key"), "{line}: {refused}");
+        }
+    }
 }

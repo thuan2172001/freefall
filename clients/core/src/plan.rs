@@ -408,4 +408,23 @@ mod tests {
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
     }
+
+    /// `client.state` reports held keys to the brain, whose gate reads them
+    /// by its own key names (control, option, cmd): a key held under another
+    /// spelling is reported under that name, and released under any spelling.
+    #[test]
+    fn held_keys_carry_the_names_the_brain_reads() {
+        let mut h = Held::default();
+        let run = |h: &mut Held, lines: &[&str]| {
+            for line in lines {
+                for e in plan(&parse(line).unwrap(), &MAP).unwrap() {
+                    h.apply(&e);
+                }
+            }
+        };
+        run(&mut h, &["hold ctrl", "hold alt", "hold win"]);
+        assert_eq!(h.names(), ["control", "option", "cmd"]);
+        run(&mut h, &["release control", "release opt", "release command"]);
+        assert!(h.is_empty(), "still held: {:?}", h.names());
+    }
 }

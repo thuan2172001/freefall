@@ -20,7 +20,9 @@ Order of checks:
    pixel click, a drop or the pointer for hold/release mouse, and the
    focused element for Space and Return. A button in a dialog whose text is
    risky asks too, unless it backs out (Cancel). Without a table only the
-   score and the client-reported focus apply.
+   score and the client-reported focus apply, except that a direct command
+   (`untasked`: MCP act, Live act) at a point no element names asks when the
+   offline check scored it, since it has no task text to score.
 A low risk score never overrides rules 1-2 or the floor.
 
 Fast path (`fast_path=True`, the default): a first tier that answers in
@@ -1603,6 +1605,15 @@ def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
 
 
+def fires_at_point(cmd: Command) -> bool:
+    """A pixel click or double click, a drag (it lands on the drop), or a
+    mouse release (a button fires where it is let go): the line acts on
+    whatever is at a point."""
+    if cmd.verb in ("click", "double"):
+        return "x" in cmd.args
+    return cmd.verb == "drag" or (cmd.verb == "release" and cmd.args.get("key") == "mouse")
+
+
 def presses_focus(cmd: Command) -> bool:
     """Space or Return reaching whatever has focus: `press`/`hold` of the
     key, or typed text with a space or a line break in it."""
@@ -2318,6 +2329,11 @@ class SafetyGate:
         fast_path: bool = True,
     ):
         self.fast_path = fast_path
+        # Direct commands (MCP act, Live act) have no task text behind them:
+        # the brain sets this while it runs them (dispatch.SessionBrain.raw).
+        # A pixel click, drag or mouse release on no element the table names,
+        # scored by the offline check, then asks (assess).
+        self.untasked = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2675,7 +2691,10 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking.
+        lets Return in a text area run without asking. While `untasked` is
+        set (direct commands: no task text behind them), a pixel click, drag
+        or mouse release on no known element, scored by the offline check,
+        asks (`fires_at_point`).
 
         `screen`: every element of this turn's table (a weak name such as an
         expiry date asks when another element names a card). `blind`: why the
@@ -2754,6 +2773,22 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
+            if (
+                not floor
+                and self.untasked
+                and (
+                    fires_at_point(cmd)
+                    or (cmd.verb == "release" and cmd.args.get("key") == "all" and self.mouse_held(held))
+                )
+                and not targets
+                and not under
+                and (getattr(self.decider, "text_only", False) or backend.startswith("local"))
+            ):
+                # The offline check scores a pixel line by its target element,
+                # or else by the task's words. A direct command has neither
+                # without an element table (Drive, full screen): a click on
+                # Send scored as an ordinary click and ran (public #1573).
+                floor = "the target is unknown and a direct command has no task to check it against"
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
