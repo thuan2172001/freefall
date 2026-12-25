@@ -42,6 +42,7 @@ from pathlib import Path
 from .audio.sources import resample
 from .config import Config
 from .console import pad
+from .typed_text import scrub, scrub_obj
 
 # A person pauses between the two instructions; `say` needs the pause spelled out.
 REQUEST = "Search for Jev, J E V. [[slnc 800]] Then open the second result."
@@ -403,7 +404,7 @@ class Bench:
                     f"error {e}" for e in summ["errors"]
                 ]
                 (self.out_dir / f"trace-{tag}-{i}.json").write_text(
-                    json.dumps(agent.trace, indent=1, default=str), encoding="utf-8"
+                    json.dumps(scrub_obj(agent.trace), indent=1, default=lambda o: scrub(str(o))), encoding="utf-8"
                 )
                 audio.cancel()
                 await asyncio.gather(audio, return_exceptions=True)
@@ -699,7 +700,8 @@ async def bench_live(args, cfg: Config) -> int:
     print(table(results))
     out = out_dir / "results.json"
     out.write_text(
-        json.dumps({"summary": summary(results), "runs": [asdict(r) for r in results]}, indent=1), encoding="utf-8"
+        json.dumps(scrub_obj({"summary": summary(results), "runs": [asdict(r) for r in results]}), indent=1),
+        encoding="utf-8",
     )
     print(f"\nraw results: {out}")
     if args.json:

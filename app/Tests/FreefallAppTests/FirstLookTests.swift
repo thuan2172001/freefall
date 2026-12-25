@@ -132,7 +132,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
     var stops = 0
     var running = true
     s.brainIsRunning = { running }
-    s.stopOwnBrain = { stops += 1; running = false }
+    s.stopOwnBrain = { done in stops += 1; running = false; done() }
     var disclosures = 0
     s.showDisclosure = { disclosures += 1 }
     s.runFirstLook()
@@ -151,7 +151,7 @@ private func firstRunState() -> (AppState, () -> [String]) {
 
 @MainActor @Test func stopAndAModeChangeEndTheFirstLook() {
     let (s, _) = firstRunState()
-    s.stopOwnBrain = {}
+    s.stopOwnBrain = { $0() }
     s.runFirstLook()
     s.stop()
     #expect(!s.firstLook)

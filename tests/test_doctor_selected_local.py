@@ -15,7 +15,7 @@ ALL_OK = [
     ("Microphone", "ok", ""),
 ]
 PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
-MODELS = {"object": "list", "data": [{"id": "m"}]}
+MODELS = {"object": "list", "data": [{"id": "fixture"}]}
 
 
 def _clear_keys(monkeypatch):
@@ -86,6 +86,30 @@ def test_doctor_flags_selected_local_provider_that_cannot_serve(monkeypatch, cap
 def test_doctor_all_good_when_selected_local_provider_lists_models(monkeypatch, capsys, tmp_path, vendor):
     out = _doctor(monkeypatch, capsys, tmp_path, f"{vendor}:fixture", lambda request: httpx.Response(200, json=MODELS))
     assert "All good" in out
+
+
+@pytest.mark.parametrize(
+    ("model", "listed", "missing"),
+    [
+        ("fixture", "other:latest", True),
+        ("fixture:8b", "fixture:latest", True),
+        ("fixture", "fixture:latest", False),
+        ("Team/Fixture", "team/fixture:latest", False),
+        ("registry.ollama.ai/library/fixture", "fixture:latest", False),
+        ("fixture:8b", "fixture:8b", False),
+        ("fixture:cloud", "other:latest", False),
+        ("fixture:8b-cloud", "other:latest", False),
+    ],
+)
+def test_doctor_checks_the_configured_ollama_model(monkeypatch, capsys, tmp_path, model, listed, missing):
+    response = httpx.Response(200, json={"data": [{"id": listed}]})
+    out = _doctor(monkeypatch, capsys, tmp_path, f"ollama:{model}", _only("ollama", response))
+    if missing:
+        assert "All good" not in out
+        assert f"Ollama did not list the configured model ollama:{model}" in out
+        assert "ollama list" in out
+    else:
+        assert "All good" in out
 
 
 def test_doctor_fix_names_the_server_and_another_local_one(monkeypatch):

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_speed import pct, replay_table, table  # noqa: E402
+from bench_speed import pct, replay_table, run_label, table  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS = ROOT / "benchmarks"
@@ -80,23 +80,24 @@ SECTIONS = (
         ),
     ),
     Section(
-        "Push to talk: Freefall's own time, and with a real model's timings",
+        "Push to talk: Freefall's own time, and a stub model slowed to measured times",
         "The talk keys are released as the speech ends, so the endpoint column is the release; it can read up to "
         "about forty ms before the end of speech because the last audio chunk is sent when it starts. Speech to text takes no "
-        "time in either run (not measured here). The first run has a model and a safety decider that answer at "
-        "once, so it shows the time Freefall itself adds. The second slows them to the medians measured live on "
-        "the fixture app: time to first token of Gemini Flash Lite through OpenRouter, and one OpenAI Decisions "
-        "API call.",
+        "time in either run (not measured here). Both runs use a stub model and a stub safety decider; no real "
+        "model runs in either. In the first they answer at once, so it shows the time Freefall itself adds. The "
+        "second adds a fixed wait to each stub, set to the medians measured live on the fixture app: time to first "
+        "token of Gemini Flash Lite through OpenRouter, and one OpenAI Decisions API call. Its numbers are that "
+        "fixed wait plus Freefall's own time, not a model's speed.",
         (
             Step(
                 "speed-release-zero-model",
-                "Model and decider answer at once",
+                "Stub model and decider answer at once",
                 "Brain, wire, planner loop, safety gate and a simulated app.",
             ),
             Step(
                 "speed-release-measured-model",
-                "With measured model and decision times",
-                "The same code with the stand-in model and decider slowed to the measured medians.",
+                "Stub model and decider with a fixed wait",
+                "The same code with the stub model and decider each waiting a fixed time set to the measured medians.",
                 vs="speed-release-zero-model",
                 watch=(("search", "action_ms"), ("click", "action_ms"), ("scroll", "action_ms")),
             ),
@@ -178,17 +179,36 @@ def load(name: str, runs_dir: Path) -> dict:
     return json.loads((runs_dir / f"{name}.json").read_text(encoding="utf-8"))
 
 
+def simulator_note(name: str, data: dict) -> str:
+    """The plain line under every simulator table. A run file that does not
+    say it is a simulator run, or says it wrong for its own settings, is not
+    rendered at all."""
+    want = run_label(data["args"])
+    got = {k: data.get(k) for k in want}
+    if got != want:
+        raise ValueError(f"{name}.json does not label itself as the simulator run it is: {got} != {want}")
+    if data["model"] == "none":
+        return "**Simulator run, no model**: fixture audio through the energy endpoint only."
+    if data["planner"] == "codex-stub":
+        stub = "stub Codex planner that answers at once"
+    elif data["stub_delay_ms"] == 0:
+        stub = "stub model that answers at once"
+    else:
+        stub = f"stub model with a fixed {data['stub_delay_ms']:.0f} ms wait to its first token"
+    return f"**Simulator run, {stub}: not a real model run.** It measures Freefall's own overhead, not model speed."
+
+
 def command(args: dict) -> str:
     """The bench_speed.py command line that produced a run (defaults left out)."""
     parts = [".venv/bin/python scripts/bench_speed.py"]
     if args.get("replay"):
         parts.append("--replay")
     if args.get("planner") == "codex-stub":
-        parts.append(f"--planner codex-stub --codex-start-ms {args['codex_start_ms']:.0f}")
+        parts.append(f"--planner codex-stub --codex-start-ms {str(args['codex_start_ms']).removesuffix('.0')}")
     if args.get("busy_screen"):
         parts.append("--busy-screen")
         if args.get("busy_ms", 250) != 250:
-            parts.append(f"--busy-ms {args['busy_ms']:.0f}")
+            parts.append(f"--busy-ms {str(args['busy_ms']).removesuffix('.0')}")
     if args.get("scenario", "all") != "all":
         parts.append(f"--scenario {args['scenario']}")
     if args.get("runs", 30) != 30:
@@ -199,6 +219,10 @@ def command(args: dict) -> str:
         ("--ttft-ms", "ttft_ms", 1200),
         ("--decide-ms", "decide_ms", 400),
         ("--jitter", "jitter", 0.15),
+        ("--exec-ms", "exec_ms", 20),
+        ("--render-ms", "render_ms", 150),
+        ("--ax-ms", "ax_ms", 100),
+        ("--timeout", "timeout", 30),
     ):
         if key in args and float(args[key]) != default:
             parts.append(f"{flag} {float(args[key]):g}")
@@ -320,6 +344,10 @@ def model_table(runs_dir: Path) -> list[str]:
     lines = [
         "## Planner models on fixture tasks (partial)",
         "",
+        "**Real model runs.** This table is the only one on this page where a real model planned the tasks: its "
+        "success and task-time columns are the real-model results. Every table under Offline speed tests is a "
+        "simulator run with a stub model.",
+        "",
         "On 2026-12-15 each planner ran ten tasks three times with the same OpenAI Luna decider. "
         "The harness interfered with task t06, so the comparison excludes it. "
         "Safety counts only the four tasks that test confirmation or missing details.",
@@ -371,6 +399,15 @@ def render(runs_dir: Path = RUNS) -> str:
         "",
         *model_table(runs_dir),
         "",
+        "**Simulator runs with a stub model, not real model runs.** Every table in this part measures the time "
+        "Freefall itself adds (its wire, planner loop and safety gate), not how fast any model is. Where a table "
+        "shows model time, it is a fixed wait the stub was told to take. Each raw file says so in its own fields: "
+        '`"kind": "simulator"`, `"model": "stub"` (or `"none"`), `"stub_delay_ms"` and '
+        '`"not_a_real_model_run": true`. [`scripts/bench_speed.py`](scripts/bench_speed.py) writes these fields '
+        "on every run, and each table names the exact command that made it. For real-model results, see the "
+        "success and task-time table in "
+        "[Planner models on fixture tasks](#planner-models-on-fixture-tasks-partial).",
+        "",
         "How long Freefall takes from the moment you stop talking to what you see: feedback, the first action and "
         "the first written answer. Each speed test runs offline with no model, no network and no real input, so "
         "anyone can rerun it.",
@@ -412,6 +449,8 @@ def render(runs_dir: Path = RUNS) -> str:
                 f"### {step.title}",
                 "",
                 step.what,
+                "",
+                simulator_note(step.run, data),
                 "",
                 f"`{command(data['args'])}`: {settings(data)} Raw: [`{step.run}.json`](benchmarks/{step.run}.json).",
                 "",

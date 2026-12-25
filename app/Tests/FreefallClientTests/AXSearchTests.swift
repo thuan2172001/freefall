@@ -47,7 +47,7 @@ import Testing
         #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: false, targetPID: nil) == "Mail")
     }
 
-    /// Dev #353 review: in Background mode keys go to the app last acted on.
+    /// In Background mode keys go to the app last acted on.
     /// The bundle id is sent only while that app is the one in front.
     @Test func theBundleIdIsSentOnlyWhileKeysGoToTheAppInFront() {
         let notes = "com.apple.Notes"

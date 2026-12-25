@@ -124,6 +124,17 @@ class GeminiLiveBackend:
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         s = self.session
+        # Gemini sends the user's words in pieces, and `finished` marks the last
+        # piece, not the whole utterance. LiveEvent's final transcript is the
+        # whole utterance (as OpenAI Realtime sends it), so the pieces are kept
+        # here until the last one arrives (#1807). Only `finished` and
+        # ACTIVITY_START end them, never turnComplete: input transcription has
+        # no guaranteed ordering with the other server messages, so talking
+        # over the model, the first words can come before the turnComplete
+        # of the turn they interrupt. The final also carries the last piece
+        # with words in it (args["last"]): LiveAgent checks it for a spoken
+        # stop too, so "wait, stop" still stops as its last piece did before.
+        heard = last = ""
         while True:
             try:
                 msg = await s.recv_message()
@@ -148,12 +159,22 @@ class GeminiLiveBackend:
                     yield LiveEvent("tool_cancel", args={"ids": ids})
             va = msg.get("voiceActivity")
             if isinstance(va, dict):
+                if va.get("type") == "ACTIVITY_START":
+                    heard = last = ""
                 yield LiveEvent("activity", active=va.get("type") == "ACTIVITY_START")
             sc = msg.get("serverContent")
             if isinstance(sc, dict):
                 tx = sc.get("inputTranscription")
-                if isinstance(tx, dict) and tx.get("text"):
-                    yield LiveEvent("transcript_in", text=tx["text"], final=bool(tx.get("finished")))
+                if isinstance(tx, dict):
+                    piece = tx.get("text") or ""
+                    heard += piece
+                    last = piece if piece.strip() else last
+                    if tx.get("finished"):
+                        if heard:
+                            yield LiveEvent("transcript_in", text=heard, final=True, args={"last": last})
+                        heard = last = ""
+                    elif piece:
+                        yield LiveEvent("transcript_in", text=piece)
                 # Text riding on the interrupted message is the tail of the
                 # reply just cut off. LiveAgent clears its reply on
                 # "interrupted", so yielding that tail after it would open the

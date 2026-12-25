@@ -81,6 +81,20 @@ import Testing
         #expect(logs.last == "frames resumed: password fields can be hidden again")
     }
 
+    /// Public #1582, #1595: on macOS 27.0 to 27.2 the switch is under Device
+    /// Control and Data Access, so the held-frames message says so.
+    @Test func noAccessMessageNamesThePageOfThisMacOS() {
+        func v(_ major: Int, _ minor: Int) -> OperatingSystemVersion {
+            OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0)
+        }
+        #expect(ScreenCapturer.accessibilityMessage(page: ControlPermission.page(v(27, 2)))
+            .hasSuffix("System Settings > Privacy & Security > Device Control and Data Access."))
+        #expect(ScreenCapturer.accessibilityMessage(page: ControlPermission.page(v(26, 6)))
+            == "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is "
+            + "allowed in System Settings > Privacy & Security > Accessibility.")
+        #expect(ScreenCapturer.needsAccessibility == ScreenCapturer.accessibilityMessage(page: ControlPermission.page()))
+    }
+
     // MARK: The focused element: every error class
 
     static let secureField = CGRect(x: 10, y: 20, width: 100, height: 22)

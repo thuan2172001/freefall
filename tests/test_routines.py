@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from brain_host import as_brain_host
+
 from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
@@ -85,7 +87,7 @@ class App:
 
 
 @asynccontextmanager
-async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True):
+async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True, platform=None, elements=(FIELD, BUTTON, SEND)):
     def unexpected(*args):
         pytest.fail("a clean replay must not construct a planner")
 
@@ -95,8 +97,9 @@ async def app(tmp_path, monkeypatch, *, mode="dry-run", enabled=True):
     try:
         await client.session.create(
             dict(mode=mode, modes=[mode], target_app="FixtureApp", capabilities=["routines"] if enabled else [])
+            | ({"platform": platform} if platform else {})
         )
-        client.frame(FIELD, BUTTON, SEND)
+        client.frame(*elements)
         yield client
         for event in client.events:
             assert not errors(event), errors(event)
@@ -161,6 +164,35 @@ def test_confirm_each_send_and_never_replan_denial(tmp_path, monkeypatch, approv
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             await client.register(send_plan())
+            client.approve = approved
+            done = await client.ask()
+            assert len(client.data("confirm.request")) == 1
+            assert "Send" in client.data("confirm.request")[0]["summary"]
+            assert done["state"] == ("done" if approved else "stopped")
+            assert client.lines == (["press #3"] if approved else [])
+            if approved:
+                assert client.commands[0]["mode"] == "background"
+
+    asyncio.run(run())
+
+
+RUST_SEND = dict(n=3, role="button", title="Send", x=90, y=60, w=30, h=16)
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+@pytest.mark.parametrize("approved", [True, False])
+def test_a_replayed_windows_or_linux_step_asks_the_same_confirmation(tmp_path, monkeypatch, platform, approved):
+    # The Rust clients' bare roles are now saved as element steps. Replaying
+    # one goes through the same gate as a live line: "Send" asks the user
+    # first, and a refusal posts nothing and never hands off to the planner.
+    plan = dict(request="Send this", target="FixtureApp", steps=[dict(action="press", role="button", label="Send")])
+
+    as_brain_host(monkeypatch, platform)
+
+    async def run():
+        async with app(tmp_path, monkeypatch, mode="background", platform=platform, elements=[RUST_SEND]) as client:
+            assert client.session.platform == platform
+            await client.register(plan)
             client.approve = approved
             done = await client.ask()
             assert len(client.data("confirm.request")) == 1
@@ -383,6 +415,48 @@ def test_coordinate_gestures_record_the_element_without_repeating_pixels(tmp_pat
                 dict(action="press", role="AXButton", label="Search"),
                 dict(action="plan", role="AXButton", label="Search"),
             ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_a_routine_send_still_counts_after_the_handoff_to_the_planner(tmp_path, monkeypatch, approved):
+    """The routine presses Send, then hands off: the planner's Send asks as a
+    second send (public #95), and a no stops with the reason, not "command
+    failed or denied"."""
+
+    async def run():
+        async with app(tmp_path, monkeypatch, mode="background") as client:
+            planner = FakeProvider(script=['press #3\ndone "sent"\n'])
+            monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+            plan = dict(
+                request="Send this",
+                target="FixtureApp",
+                steps=[
+                    dict(action="press", role="AXButton", label="Send"),
+                    dict(action="press", role="AXButton", label="Search"),
+                ],
+            )
+            await client.register(plan)
+            client.after = lambda app: app.frame(FIELD, dict(BUTTON, title="Find"), SEND)
+            answers = iter([True, approved])
+
+            async def send(message, _send=client.send):
+                event = json.loads(message)
+                if event["type"] == "confirm.request":
+                    client.approve = next(answers)
+                await _send(message)
+
+            client.send = send
+            done = await client.ask()
+            asks = client.data("confirm.request")
+            assert len(asks) == 2 and "sends again" in asks[1]["summary"]
+            if approved:
+                assert client.lines[:2] == ["press #3", "press #3"]
+            else:
+                assert done["state"] == "stopped" and client.lines == ["press #3"]
+                message = client.data("error")[-1]["message"]
+                assert "not sent again" in message and "command failed or denied" not in message
 
     asyncio.run(run())
 

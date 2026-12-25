@@ -46,7 +46,8 @@ public struct CompanionNotice: Equatable, Sendable {
         case "timeout":
             short = "Took too long, so I stopped"
         case "stuck":
-            short = "Stuck on the same step, so I stopped"
+            // The brain's stuck_reason for the same text typed again (public #1313).
+            short = lower.contains("same text was typed") ? "Typed the same text again, so I stopped" : "Stuck on the same step, so I stopped"
         case "max_turns":
             short = "Ran out of steps before finishing"
         case "unverified":

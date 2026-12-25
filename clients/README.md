@@ -11,7 +11,7 @@ make check-windows      # type-check the real Windows backends from any OS (need
 make test-linux         # Linux crate only
 make check-linux        # type-check the Linux backends for x86_64 Linux from any OS (rustup target)
 make e2e-linux          # Linux only: real backends against Xvfb, at-spi2-core and GTK windows
-make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (never published)
+make appimage-linux     # Linux x86_64 only: AppImage with the bundled brain (the release workflow builds the published one)
 make build-clients      # release binaries
 ```
 
@@ -41,6 +41,7 @@ headless binaries refuse it).
 ```
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
                [--max-width N]
+freefall-linux stop     stop the running client (see "Stop on any desktop")
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -55,14 +56,62 @@ names this flag.
 |---|---|---|
 | Full screen (default) | root window, RandR monitors | ScreenCast portal, monitor source, PipeWire (`pipewire` feature) |
 | Private mode (fail closed) | the target's own window pixmaps (Composite) on a black frame; windows by `_NET_WM_PID` plus /proc start time; a window shows only after Damage reports the app redrew all of it since its pixmap was made (first redirect, map, resize) | ScreenCast portal, window source (the compositor streams that one window) |
-| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read; full-screen runs never touch AT-SPI | same |
+| Password manager windows (desktop apps) | the visible part blacked out of every frame, full screen and Private mode, by /proc name, executable or WM_CLASS, and the KDE wallet daemon's "KDE Wallet" and Seahorse's "Passwords and Keys" by exact WM_NAME (`privacy::is_password_manager`); a managed, non-32-bit window above covers it (`privacy::visible_vaults`); the list is read before and after each grab; `--show-password-managers` turns it off | not hidden: the portal hands over finished frames and lists no windows |
+| Accessibility (Private mode only) | AT-SPI over zbus, only connections whose pid (and start time) is the target, checked again for every bus name met while walking; password text never read (listed by role and frame only); full-screen runs never touch AT-SPI | same |
 | Background mode | AT-SPI Action (a press-like action only, never "action 0"), EditableText, Component.GrabFocus; pointer and keyboard untouched; coordinate input refused | same |
 | Drive mode | XTest (refused while the user holds a modifier) | RemoteDesktop portal |
 | Esc twice | XInput2 raw events; XTest input is tagged as the agent's | GlobalShortcuts portal stop shortcut (default Super+Esc), stops everything at once; counts only when the compositor reports the keys it bound |
+| Stop on any desktop | `freefall-linux stop`, or `kill -USR1 <pid>` | same |
 
-Background mode needs a working stop monitor: without one (no XInput2, or a
-stop shortcut the compositor did not bind) only dry-run and guide run.
+Every run prints at its start which stops are active, for example
+`stop: press the stop shortcut (Super+Escape); or run freefall-linux stop ...;
+or run kill -USR1 4242`, and, on its own line, why one that usually works is
+missing (`stop: not available: the stop shortcut: ...`, with the portal's
+own words). The sharing line after the yes names the same ones.
+
+`freefall-linux stop` (`Freefall.AppImage stop`, or `freefall stop` with the
+one-line install) creates `~/.freefall/stop` (always as a new file, mode
+0600, so a link put there is refused, never followed; `~/.freefall` is made
+or tightened to 0700). A running client checks for it
+every 100 ms, removes it and stops everything at once, like Esc twice. It
+needs nothing from the desktop, so it works where the stop shortcut can not
+be bound (public #820, #2297, #2417, #2392): GNOME before 48 (no
+GlobalShortcuts portal), GNOME without an installed `.desktop` file for the
+app id ("An app id is required"), and Hyprland, which ignores the proposed
+keys and binds none. To stop with one key there, add a custom shortcut in
+the desktop's own keyboard settings that runs `freefall-linux stop` (GNOME:
+Settings > Keyboard > Custom Shortcuts; Hyprland: `bind = SUPER SHIFT,
+Escape, exec, freefall stop`; use the full path of the AppImage or of
+`freefall-linux` when it is not on the desktop's PATH), or run it from
+another terminal. SIGUSR1 to the
+client's process id (printed at start) does the same. A stop file left from
+before a run is removed when the run starts, so it never stops a new run.
+Ctrl+C in the client's terminal also ends the run. Esc twice on X11 and the
+stop shortcut on Wayland keep working as before, next to it, and if any of
+these watchers ends, the run stops. The Linux client sends no voice, so a
+spoken stop word does not apply to it.
+
+Background mode needs at least one working stop (Esc twice, a bound stop
+shortcut, or the stop file): without any, only dry-run and guide run, and
+the refusal names each reason.
 Portal calls time out (10 s for a call, 120 s for a dialog answer).
+The screen-share dialog is remembered (public #2608): Freefall asks the
+portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
+for a screencast, on SelectDevices for screencast plus remote desktop) and
+sends back the `restore_token` the last Start returned, so after you allow
+it once (KDE: "allow without asking next time") the next run starts without
+the dialog. Tokens are kept in `~/.freefall/portal-restore/` (folder 0700,
+files 0600), one per session kind and source: full screen has its own, and
+a Private-mode window has one per `--private` name (the file is named by
+the SHA-256 of the whole name), so a window picked for one app is never
+restored for full screen or another app. `--private pid:N` is never
+remembered: a later process with that number is another app. When a
+remembered window is restored, the run prints one line naming the app and
+the token file to delete to pick another window. A token is used once and
+replaced by the new one. If the portal refuses a saved token, it is deleted
+and the dialog shows again; a cancelled dialog is not asked again in that
+run. To forget every choice, delete that folder (or revoke it in the
+desktop's settings).
 After the Wayland portal opens the stream, Freefall waits up to 5 seconds
 for the first usable PipeWire frame. If the portal omits the stream size
 or reports an empty size, Freefall uses the frame dimensions.
@@ -90,10 +139,20 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
-  at runtime have not run; the AppImage script has run there (see the PR).
-- Wayland Private mode: the portal does not say which process owns the
-  window the user picked, so the binding is the user's pick in the dialog.
+  passes, and `pw.rs` type-checks against libpipewire. The AppImage script
+  has run there (see the PR).
+- Real Wayland, reported by the contributors of the first-frame fix (#967)
+  on their branches: Hyprland 0.56.2 with PipeWire 1.6.8 (Arch/Omarchy),
+  full-screen and window capture against a loopback stub; GNOME (Ubuntu), a
+  full-screen dry run against the brain with the fake model. KDE, wlroots
+  and the RemoteDesktop portal still need live runs.
+- Wayland Private mode: requires the portal to report a window `source_type`
+  (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
+  No frame of the picked window is sent until it is drawn: frames that are all
+  black (a buffer the compositor has not drawn into yet) are dropped, and the
+  session fails if none is drawn in 5 s. The portal still does not say which
+  process owns the picked window, so the binding is the user's pick in the
+  dialog.
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in
@@ -108,6 +167,11 @@ clients print at the start of every run which hosted services the brain sends
 the screen, text or audio to, from its `session.created`; a job an older brain
 does not report is printed as "an unknown service". `Freefall.AppImage brain`
 and `freefall-brain.cmd` run by hand do not add the flag.
+
+On Linux, if `--brain URL` selects an endpoint other than the default
+`ws://127.0.0.1:8765/v1/session`, the AppImage connects the client directly.
+Start the brain at that endpoint separately. The client says that brain is
+not verified, as for any brain this launch did not start.
 
 Consent before the first frame: a run without `--text` connects, prints
 "connected, no screen sent" and exits. It sends no frame, and the client

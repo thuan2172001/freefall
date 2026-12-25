@@ -27,7 +27,7 @@ from PIL import Image, ImageChops
 
 from .. import draw
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import MAX_ACT_LINES, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
@@ -54,7 +54,10 @@ Tools:
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
-ACT_LINE_LIMIT = 12
+# The shared act batch cap (src/freefall/commands.py): the brain refuses a bigger
+# batch too, so the number lives in one place.
+ACT_LINE_LIMIT = MAX_ACT_LINES
+DRAW_LINE_LIMIT = 12
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # Agent voice counts as still playing this long after its estimated end:
 # the client starts playing a little after the audio arrives here.
@@ -100,7 +103,11 @@ TOOLS = [
         {
             "type": "object",
             "properties": {
-                "lines": {"type": "array", "items": {"type": "string"}, "description": "One draw line per item."}
+                "lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": f"One draw line per item, at most {DRAW_LINE_LIMIT} per call.",
+                }
             },
             "required": ["lines"],
         },
@@ -486,10 +493,15 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
-            self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
-            self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
-            await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
+            text = (self.user_text + ev.text) if not ev.final else ev.text
+            # A final transcript is the whole utterance, so the next partial
+            # starts a new caption, even with no speech start in between.
+            self.user_text = "" if ev.final else text
+            self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
+            await s.emit("live.transcript", role="user", text=text[-400:], final=ev.final)
+            # The whole utterance, or its last piece ("wait, " + "stop"): a
+            # backend that sends the utterance in pieces gives it as args["last"].
+            if ev.final and self.duplex and (is_stop(ev.text) or is_stop(ev.args.get("last") or "")):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
@@ -715,9 +727,14 @@ class LiveAgent:
             lines = [l for l in lines.splitlines() if l.strip()]
         if not lines:
             return {"ok": False, "error": "no lines"}
+        # Refuse an oversized batch before any target is looked up or the
+        # turn is taken: drawing only the first lines and reporting success
+        # would tell the model it drew everything.
+        if len(lines) > DRAW_LINE_LIMIT:
+            return {"ok": False, "done": [], "error": f"draw accepts at most {DRAW_LINE_LIMIT} lines. No lines ran."}
         frame = self.s.ring.newest()
         ready: list[str] = []
-        for line in lines[:12]:
+        for line in lines:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)

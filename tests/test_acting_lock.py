@@ -4,6 +4,7 @@ however it was started."""
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -19,12 +20,13 @@ from test_brain import make
 real_lock_path = acting.lock_path  # before the per-test fixture swaps it
 
 HOLDER = """
+import os
 import sys
 from pathlib import Path
 from freefall.safety import acting
 acting.lock_path = lambda: Path(sys.argv[1])
 with acting.acting():
-    print("held", flush=True)
+    print("held", os.getpid(), flush=True)
     sys.stdin.read()
 """
 
@@ -46,13 +48,20 @@ def test_another_process_holds_it_until_it_dies():
         text=True,
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )
+    # In a Windows venv, holder is the python.exe launcher and the lock belongs
+    # to the interpreter it starts, so kill the process that says it holds it.
+    pid = None
     try:
-        assert holder.stdout.readline().strip() == "held"
+        word, pid = holder.stdout.readline().split()
+        assert word == "held"
         with pytest.raises(AgentActing):
             with acting.acting():
                 pass
     finally:
-        holder.kill()  # no clean exit: the OS lets go of the lock
+        if pid is None:
+            holder.kill()
+        else:  # no clean exit: the OS lets go of the lock
+            os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
         holder.wait(10)
     with acting.acting():
         pass

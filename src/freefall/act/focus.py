@@ -11,19 +11,22 @@ from macOS 14 and may be declined for a process that is not an app with a
 main run loop (the CLI), so when the target is not read back in front the
 app is opened by its bundle id (`/usr/bin/open -b`) and read back again.
 
-macOS only. The frontmost app is read from LaunchServices (`lsappinfo`),
+On macOS the frontmost app is read from LaunchServices (`lsappinfo`),
 which is always current: NSWorkspace's frontmostApplication is refreshed on
-the main run loop, which the CLI does not run, so it can be stale. Other
+the main run loop, which the CLI does not run, so it can be stale. On
+Windows it is the foreground window's process (`WindowsFrontApp`). Other
 platforms have no reader (`make_front_app` returns None): no target is
 recorded and keyboard lines go to whichever app has focus, as before.
 """
 
 from __future__ import annotations
 
+import functools
 import re
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from typing import Callable, Protocol
 
 LSAPPINFO = "/usr/bin/lsappinfo"
@@ -113,6 +116,125 @@ class MacFrontApp:
         return done.returncode == 0
 
 
+@functools.cache
+def _win32() -> SimpleNamespace:
+    """user32 and kernel32 with typed signatures, loaded on first use (ctypes,
+    no new dependency; nothing is loaded on other platforms)."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return SimpleNamespace(ctypes=ctypes, wintypes=wintypes, user32=user32, kernel32=kernel32, enum_proc=enum_proc)
+
+
+GW_OWNER = 4
+SW_RESTORE = 9
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+class WindowsFrontApp:
+    """The foreground window's process (user32). Windows lets only the
+    process that owns the foreground, or one attached to its input thread,
+    move it: activation attaches to that thread for the call, so no key is
+    pressed to unlock it. There is no bundle id to open an app by, so the
+    `open_app` fallback fails closed; `bundle_id` is the executable's name."""
+
+    def _pid_of(self, hwnd) -> int | None:
+        w = _win32()
+        pid = w.wintypes.DWORD()
+        w.user32.GetWindowThreadProcessId(hwnd, w.ctypes.byref(pid))
+        return pid.value or None
+
+    def front_pid(self) -> int | None:
+        try:
+            hwnd = _win32().user32.GetForegroundWindow()
+            return self._pid_of(hwnd) if hwnd else None
+        except Exception:
+            return None
+
+    def _window(self, pid: int):
+        """The process's topmost visible, unowned window (EnumWindows goes top
+        down), or None."""
+        w = _win32()
+        found = []
+
+        def visit(hwnd, _):
+            if w.user32.IsWindowVisible(hwnd) and not w.user32.GetWindow(hwnd, GW_OWNER) and self._pid_of(hwnd) == pid:
+                found.append(hwnd)
+                return False
+            return True
+
+        w.user32.EnumWindows(w.enum_proc(visit), 0)
+        return found[0] if found else None
+
+    def activate(self, pid: int) -> bool:
+        try:
+            w = _win32()
+            hwnd = self._window(pid) if pid > 0 else None
+            if hwnd is None:
+                return False
+            if w.user32.IsIconic(hwnd):
+                w.user32.ShowWindow(hwnd, SW_RESTORE)
+            me = w.kernel32.GetCurrentThreadId()
+            front = w.user32.GetForegroundWindow()
+            theirs = w.user32.GetWindowThreadProcessId(front, None) if front else 0
+            attached = bool(theirs) and theirs != me and bool(w.user32.AttachThreadInput(me, theirs, True))
+            try:
+                return bool(w.user32.SetForegroundWindow(hwnd))
+            finally:
+                if attached:
+                    w.user32.AttachThreadInput(me, theirs, False)
+        except Exception:
+            return False
+
+    def open_app(self, pid: int) -> bool:
+        return False
+
+    def bundle_id(self, pid: int) -> str | None:
+        """The executable's file name, lowercased (`notepad.exe`)."""
+        try:
+            w = _win32()
+            handle = w.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return None
+            try:
+                size = w.wintypes.DWORD(32768)
+                buf = w.ctypes.create_unicode_buffer(size.value)
+                if not w.kernel32.QueryFullProcessImageNameW(handle, 0, buf, w.ctypes.byref(size)):
+                    return None
+            finally:
+                w.kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+        return buf.value.rsplit("\\", 1)[-1].lower() or None
+
+    def app_name(self, pid: int) -> str | None:
+        return None  # the prompt names the app by its executable (bundle_id)
+
+
 def bring_to_front(
     front: FrontApp,
     pid: int,
@@ -142,4 +264,6 @@ def bring_to_front(
 
 
 def make_front_app() -> FrontApp | None:
-    return MacFrontApp() if sys.platform == "darwin" else None
+    if sys.platform == "darwin":
+        return MacFrontApp()
+    return WindowsFrontApp() if sys.platform == "win32" else None

@@ -12,6 +12,18 @@ import sys
 
 import pytest
 
+import loopback_pairs
+from hang_guard import pytest_configure, pytest_enter_pdb, pytest_runtest_protocol, pytest_unconfigure
+
+# A test that runs over 2 minutes (or its timeout_s mark) stops the run with
+# every thread's traceback (tests/hang_guard.py).
+__all__ = ["pytest_configure", "pytest_enter_pdb", "pytest_runtest_protocol", "pytest_unconfigure"]
+
+# Windows: asyncio's loopback TCP pairs close with a reset, so thousands of
+# event loops cannot use up the loopback ports (tests/loopback_pairs.py).
+if sys.platform == "win32":
+    loopback_pairs.install()
+
 ISSUE = "issue #63"
 
 POSIX_UID = "the ChatGPT plan provider calls os.getuid, so it cannot run on Windows"
@@ -86,6 +98,18 @@ def _no_real_speech_models(tmp_path_factory: pytest.TempPathFactory, monkeypatch
     would answer where the test expects an error. Tests that need one set
     FREEFALL_MODELS_DIR themselves."""
     monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path_factory.mktemp("speech-models")))
+
+
+@pytest.fixture(autouse=True)
+def _typed_values_per_test():
+    """Values a test typed are scrubbed from what the brain writes for the
+    rest of the process (typed_text.py): each test starts with none, so one
+    test's typed "Jev" does not change another's task titles."""
+    from freefall import typed_text
+
+    typed_text.forget_all()
+    yield
+    typed_text.forget_all()
 
 
 @pytest.fixture(autouse=True)

@@ -20,6 +20,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+import pytest
+
 from brain_host import as_brain_host
 
 from freefall.commands import Command
@@ -49,6 +51,9 @@ def _command(c: dict) -> Command:
     return Command(c["verb"], {k: v for k, v in c.items() if k != "verb"}, raw="")
 
 
+# 40 to 65 s under coverage (make ci-python) on a large Linux machine, more on
+# a CI runner, so the run's 2 minute limit is too close.
+@pytest.mark.timeout_s(300)
 def test_every_text_gets_the_same_deny_verdicts():
     bad = []
     for case in fixture()["texts"]:
@@ -193,6 +198,9 @@ def _members(ranges) -> set[int]:
     return {cp for a, b in ranges for cp in range(a, b + 1)}
 
 
+# Every sweep over every code point: 105 to 180 s under coverage (make
+# ci-python) on a large Linux machine, over 2 minutes on a CI runner.
+@pytest.mark.timeout_s(600)
 def test_code_point_sweeps_are_unchanged():
     """Every sweep, on any Python: a code point is compared only when this
     Python reads it the way the fixture's Python did (word and space

@@ -50,7 +50,7 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
 /// that is null (the app is in the background, so Windows reports no
 /// focus), the caret's window, then the thread's active window, then the
 /// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()

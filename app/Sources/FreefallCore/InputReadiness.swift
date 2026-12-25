@@ -74,21 +74,27 @@ public enum InputReadiness {
     /// Settings note for a switch that is on in System Settings but does not
     /// hold for this copy of Freefall: macOS keeps the grant of an older build
     /// (an update or a rebuild changes the signature). Nil when nothing is off.
-    public static func staleGrantNote(_ p: Permissions, controlName: String = ControlPermission.name()) -> String? {
+    /// `page` is the page that lists Freefall: Device Control and Data Access
+    /// on macOS 27.0 to 27.2 (public #1582, #1595).
+    public static func staleGrantNote(_ p: Permissions, page: String = ControlPermission.page()) -> String? {
         var off: [String] = []
         if !p.screenRecordingWorks { off.append("Screen Recording") }
-        if !p.accessibility { off.append(controlName) }
+        if !p.accessibility { off.append(page) }
         guard !off.isEmpty else { return nil }
         return "Already on for Freefall in System Settings? macOS can keep the entry of an older copy after an "
             + "update or a rebuild. In \(off.joined(separator: " and ")), select Freefall, remove it with -, "
             + "add this copy with +, then quit and reopen Freefall."
     }
 
-    public static func accessibility(controlName: String = ControlPermission.name()) -> Problem {
+    /// `page` is where the switch is: on macOS 27.0 to 27.2 the permission is
+    /// still called Accessibility but lives under Device Control and Data
+    /// Access (public #1582, #1595).
+    public static func accessibility(controlName: String = ControlPermission.name(),
+                                     page: String = ControlPermission.page()) -> Problem {
         Problem(id: "accessibility",
                 short: controlName == "Accessibility" ? "Allow Accessibility for Freefall" : "Allow Freefall in Protection Override",
                 full: "Freefall cannot read or use other apps: \(controlName) is off for Freefall, so no screen is sent "
-                    + "and nothing is clicked or typed. Open \(settings) > \(controlName), turn on Freefall "
+                    + "and nothing is clicked or typed. Open \(settings) > \(page), turn on Freefall "
                     + "(not your terminal). If it is already on, turn it off and on again, or remove Freefall with - "
                     + "and add this copy with +.")
     }
@@ -112,18 +118,20 @@ public enum InputReadiness {
     /// Accessibility matter in every mode: without Accessibility, frames are
     /// held (password fields cannot be hidden), so the model sees nothing.
     public static func problems(_ p: Permissions, for input: Input,
-                                controlName: String = ControlPermission.name()) -> [Problem] {
+                                controlName: String = ControlPermission.name(),
+                                page: String = ControlPermission.page()) -> [Problem] {
         var out: [Problem] = []
         if input == .spoken, let mic = microphone(p.microphone) { out.append(mic) }
         if !p.screenRecordingWorks { out.append(screenRecording()) }
-        if !p.accessibility { out.append(accessibility(controlName: controlName)) }
+        if !p.accessibility { out.append(accessibility(controlName: controlName, page: page)) }
         return out
     }
 
     /// The problem that stops this request, nil when it can go.
     public static func blocking(_ p: Permissions, for input: Input,
-                                controlName: String = ControlPermission.name()) -> Problem? {
-        problems(p, for: input, controlName: controlName).first
+                                controlName: String = ControlPermission.name(),
+                                page: String = ControlPermission.page()) -> Problem? {
+        problems(p, for: input, controlName: controlName, page: page).first
     }
 
     // MARK: - Status file for `freefall-client doctor`

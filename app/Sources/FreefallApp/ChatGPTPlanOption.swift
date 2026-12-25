@@ -200,7 +200,7 @@ extension AppState {
         p.standardError = out
         let state = LoginOutput()
         out.fileHandleForReading.readabilityHandler = { h in
-            let chunk = h.availableData
+            let chunk = PipeRead.available(h)  // never availableData: it raises on EAGAIN (#591)
             guard !chunk.isEmpty, let url = state.add(chunk) else { return }
             DispatchQueue.main.async { page(url) }
         }

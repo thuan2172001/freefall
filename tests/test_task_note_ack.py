@@ -36,7 +36,11 @@ def updates(s):
 
 @pytest.mark.parametrize(
     "reply, status",
-    [({"ok": True}, "ok"), ({"ok": False, "error": "refused"}, "error: refused"), (None, "error: no acknowledgement")],
+    [
+        ({"ok": True}, "ok"),
+        ({"ok": False, "error": "refused"}, "error: refused"),
+        (None, "sent, no acknowledgement: it may have run"),
+    ],
 )
 def test_note_waits_for_acknowledgement(reply, status):
     async def run():

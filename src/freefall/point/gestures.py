@@ -22,6 +22,7 @@ from .wire import Rect
 MOVE_MIN_PX = 3  # smaller moves are not worth a command
 DRAG_MIN_PX = 4  # a hold released closer than this is a click
 SCROLL_PX = 40  # one wheel line in Freefall's scroll grammar (EventPlan.scrollPxPerLine)
+MAX_SCROLL_TICKS = 500  # one step's scroll: past this it is not a gesture, and the client posts Int32
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ def classify(
     scroll = sum(r[4] for r in rows if abs(r[4]) >= scroll_threshold) * scroll_gain
     if scroll:
         ticks = int(scroll) or (1 if scroll > 0 else -1)
+        ticks = max(-MAX_SCROLL_TICKS, min(MAX_SCROLL_TICKS, ticks))
         return Gesture("scroll", x, y, ticks)
     presses = sum(1 for before, now in zip([held, *left[:-1]], left) if now and not before)
     if presses >= 2:

@@ -248,7 +248,13 @@ fn private_background_session_types_and_presses_through_ui_automation() {
     assert_eq!(
         table.iter().filter(|e| e.role == "field").count(),
         1,
-        "the password field is never listed: {table:?}"
+        "the password field is not listed as a plain field: {table:?}"
+    );
+    let pw: Vec<_> = table.iter().filter(|e| e.role == "password").collect();
+    assert_eq!(pw.len(), 1, "the password field is listed by role: {table:?}");
+    assert!(
+        pw[0].title.is_none() && pw[0].label.is_none() && pw[0].id.is_none() && pw[0].value.is_none(),
+        "the password field is listed by role and frame only: {table:?}"
     );
     std::fs::write(
         &script,
@@ -324,6 +330,212 @@ fn full_screen_capture_sends_the_primary_display() {
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);
+}
+
+/// Each test runs on a thread of its own, and windows-rs keeps the WinRT
+/// factories it has used for the whole process. The COM apartment must
+/// outlive the thread that first called win::init: when it did not, the
+/// second thread to make a capture backend crashed the whole test process
+/// with an access violation.
+#[test]
+fn the_capture_backend_can_be_made_again_after_its_first_thread_exits() {
+    if !enabled() {
+        return;
+    }
+    for _ in 0..2 {
+        std::thread::spawn(|| {
+            win::init().unwrap();
+            win::capture::WinCapture::new(None).map(drop)
+        })
+        .join()
+        .expect("the thread ended")
+        .expect("a capture backend");
+    }
+}
+
+/// A decoded Private-mode frame of the fixture: 24-bit BGR, one frame pixel
+/// per screen pixel, and the screen position of its top-left pixel.
+struct Picture {
+    width: u32,
+    origin: [f64; 2],
+    bgr: Vec<u8>,
+}
+
+impl Picture {
+    /// The pixel at a screen position.
+    fn at(&self, x: i32, y: i32) -> [u8; 3] {
+        let (fx, fy) = (
+            (x as f64 - self.origin[0]) as usize,
+            (y as f64 - self.origin[1]) as usize,
+        );
+        let i = (fy * self.width as usize + fx) * 3;
+        [self.bgr[i], self.bgr[i + 1], self.bgr[i + 2]]
+    }
+}
+
+/// The fixture's own window: its handle and `[left, top, right, bottom]`.
+fn fixture_window(target: TargetBinding) -> (isize, [i32; 4]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some((hwnd, w)) = win::probe::windows()
+            .into_iter()
+            .find(|(_, w)| w.owner == target && w.on_screen)
+        {
+            let [x, y, width, height] = w.rect.map(|v| v as i32);
+            return (hwnd, [x, y, x + width, y + height]);
+        }
+        assert!(Instant::now() < deadline, "the fixture has no window");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One Private-mode frame of the fixture as the session would send it,
+/// decoded with the Windows Imaging Component (which also encoded it).
+fn private_picture(capture: &mut dyn Capture, target: TargetBinding) -> Picture {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat24bppBGR, IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "freefall-fixture".into(),
+    };
+    let bounds = capture.display_bounds(1).unwrap();
+    let plan = privacy::plan_capture(&scope, bounds, &capture.windows()).unwrap();
+    let f = capture.grab(1, &plan).unwrap();
+    assert_eq!(f.owner, Some(target));
+    assert_eq!(f.width as f64, plan.region[2], "the fixture's frame is not scaled");
+    // SAFETY: COM is initialized by win::init; every buffer outlives its call.
+    let bgr = unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+        let stream = factory.CreateStream().unwrap();
+        stream.InitializeFromMemory(&f.jpeg).unwrap();
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .unwrap();
+        let decoded = decoder.GetFrame(0).unwrap();
+        assert_eq!(decoded.GetPixelFormat().unwrap(), GUID_WICPixelFormat24bppBGR);
+        let mut bgr = vec![0u8; f.width as usize * f.height as usize * 3];
+        decoded.CopyPixels(std::ptr::null(), f.width * 3, &mut bgr).unwrap();
+        bgr
+    };
+    Picture {
+        width: f.width,
+        origin: [plan.region[0], plan.region[1]],
+        bgr,
+    }
+}
+
+fn fixture_target(fx: &Fixture) -> TargetBinding {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let target = loop {
+        match win::find_target("freefall-fixture") {
+            Ok(t) => break t,
+            Err(e) if Instant::now() > deadline => panic!("{e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    assert_eq!(target.pid, fx.pid);
+    target
+}
+
+/// Windows only sends a frame when the window changed, and a capture's
+/// buffers keep the size it started with. A window made larger must still be
+/// captured whole at once, not cut off at its old size until it next redraws.
+#[test]
+fn a_window_that_grows_is_captured_whole_without_waiting_for_a_redraw() {
+    if !enabled() {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
+    win::init().unwrap();
+    let fx = fixture();
+    let target = fixture_target(&fx);
+    let mut capture = win::capture::WinCapture::new(Some(target)).unwrap();
+    let (hwnd, [left, top, right, bottom]) = fixture_window(target);
+    private_picture(&mut capture, target); // the capture starts at this size
+
+    let (wider, taller) = (right - left + 240, bottom - top + 160);
+    // SAFETY: resizes the fixture's own window; no input is sent.
+    unsafe {
+        SetWindowPos(
+            win::probe::hwnd(hwnd),
+            None,
+            0,
+            0,
+            wider,
+            taller,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(700)); // repainted, and still again
+    let (_, grown) = fixture_window(target);
+    assert_eq!(grown, [left, top, left + wider, top + taller]);
+
+    let p = private_picture(&mut capture, target);
+    // The window's background: just inside the old bottom-left corner, and
+    // just inside the new bottom-right one, which the old size did not reach.
+    let old_part = p.at(left + 8, bottom - 8);
+    let new_part = p.at(grown[2] - 12, grown[3] - 12);
+    let close = old_part.iter().zip(new_part).all(|(a, b)| a.abs_diff(b) <= 24);
+    assert!(
+        close,
+        "the grown part is not the window's: {new_part:?} there, {old_part:?} in the old part"
+    );
+}
+
+/// More changes than the frame pool has buffers, then stillness: the frame
+/// must show the last one. Windows keeps the frames nobody took and drops
+/// the new ones, so reading the pool only when a frame is wanted shows an
+/// early change and never the final state.
+#[test]
+fn after_several_changes_the_frame_shows_the_last_one() {
+    if !enabled() {
+        return;
+    }
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetWindowRect, SW_HIDE, SW_SHOW, ShowWindow};
+    win::init().unwrap();
+    let fx = fixture();
+    let target = fixture_target(&fx);
+    let mut capture = win::capture::WinCapture::new(Some(target)).unwrap();
+    let (hwnd, _) = fixture_window(target);
+    let mut r = RECT::default();
+    // SAFETY: reads the fixture's button (control id 3) and where it is.
+    let button = unsafe {
+        let button = GetDlgItem(Some(win::probe::hwnd(hwnd)), 3).unwrap();
+        GetWindowRect(button, &mut r).unwrap();
+        button
+    };
+    // Dark pixels where the button is: its label, when it is shown.
+    let label = |p: &Picture| {
+        let mut dark = 0;
+        for y in r.top + 4..r.bottom - 4 {
+            for x in r.left + 4..r.right - 4 {
+                dark += p.at(x, y).iter().all(|c| *c < 110) as u32;
+            }
+        }
+        dark
+    };
+    let shown = private_picture(&mut capture, target);
+    assert!(label(&shown) > 0, "the button's label is in the first frame");
+
+    // Hide, show, hide, show, hide, slowly enough that each is a frame of its
+    // own, with no capture in between. Nothing is sent to the fixture's input.
+    for i in 0..5 {
+        // SAFETY: shows or hides the fixture's own button.
+        let _ = unsafe { ShowWindow(button, if i % 2 == 0 { SW_HIDE } else { SW_SHOW }) };
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let hidden = private_picture(&mut capture, target);
+    assert_eq!(
+        label(&hidden),
+        0,
+        "the frame shows an earlier change: the button is hidden now"
+    );
 }
 
 #[test]

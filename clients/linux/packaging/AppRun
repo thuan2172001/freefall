@@ -2,9 +2,12 @@
 # Freefall AppImage entry point.
 #
 #   Freefall.AppImage [client flags]   start the brain on 127.0.0.1:8765 if
-#                                      none is running, then the client
+#                                      none is running, then the client;
+#                                      a custom --brain URL starts only the client
 #   Freefall.AppImage brain [flags]    run only the brain (loopback)
 #   Freefall.AppImage client [flags]   run only the client
+#   Freefall.AppImage stop             stop the running client (works on every
+#                                      desktop; bind it to a key)
 #
 # Client flags: freefall-linux --help. Dry-run is the default mode; full
 # screen is the default capture, --private NAME binds one app instead.
@@ -12,6 +15,7 @@ set -eu
 HERE="$(dirname "$(readlink -f "$0")")"
 PY="$HERE/python/bin/python3"
 CLIENT="$HERE/usr/bin/freefall-linux"
+DEFAULT_BRAIN=ws://127.0.0.1:8765/v1/session
 export PYTHONNOUSERSITE=1
 
 brain() {
@@ -20,6 +24,27 @@ brain() {
 
 listening() {
   "$PY" -I -c 'import socket, sys; s = socket.socket(); s.settimeout(0.3); sys.exit(s.connect_ex(("127.0.0.1", 8765)))'
+}
+
+# Match the client's last --brain value without mistaking a request or
+# private app name for an option. The client still validates every flag.
+custom_brain() {
+  endpoint=$DEFAULT_BRAIN
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --brain)
+        [ "$#" -ge 2 ] || return 1
+        endpoint=$2
+        shift
+        ;;
+      --text|--mode|--private|--seconds|--max-width)
+        [ "$#" -ge 2 ] || return 1
+        shift
+        ;;
+    esac
+    shift
+  done
+  [ "$endpoint" != "$DEFAULT_BRAIN" ]
 }
 
 # The install command for PipeWire's library on this distribution.
@@ -55,12 +80,19 @@ need_pipewire() {
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
+  # Only writes the stop file: no brain is started and no screen is opened
+  # (the client binary still needs PipeWire's library to load).
+  stop) shift; need_pipewire; exec "$CLIENT" stop "$@" ;;
 esac
 
 need_pipewire
 
 # Only the token made below proves a brain; never one from the environment.
 unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
+# An explicitly selected endpoint is managed by the caller, even on loopback.
+if custom_brain "$@"; then
+  exec "$CLIENT" "$@"
+fi
 # A brain already listens: the client uses it. If it is another Freefall's
 # brain, which serves only the Freefall that started it, the client says so in
 # plain words and exits 3 (close the other Freefall first).
@@ -95,7 +127,7 @@ trap 'exit 143' TERM
 # nothing (same handshake as the Mac app). A brain this script did not start
 # (the exec above) gets no token, and the client says it is not verified.
 FREEFALL_OWNER_TOKEN=$("$PY" -I -c 'import secrets; print(secrets.token_hex(32))')
-FREEFALL_OWNER_BRAIN=ws://127.0.0.1:8765/v1/session
+FREEFALL_OWNER_BRAIN=$DEFAULT_BRAIN
 export FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
 # The brain keeps the shell's keys, but a hosted safety check or speech-to-text
 # only when named (public #1250); `Freefall.AppImage brain` run by hand does not add it.

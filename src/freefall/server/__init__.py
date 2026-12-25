@@ -23,6 +23,8 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..config import ConfigError
+from ..redact import redact
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -158,6 +160,10 @@ class Hub:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
+                except ConfigError as exc:
+                    # A model spec no request can use (public #2487): say what to
+                    # fix, instead of the bad_event below and a client timeout.
+                    await s.emit("error", code="bad_config", message=redact(str(exc)))
                 except (
                     ValueError,
                     TypeError,

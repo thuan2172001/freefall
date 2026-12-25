@@ -90,11 +90,11 @@ final class SpeechModels: ObservableObject {
         func onMain(_ f: @escaping () -> Void) {
             DispatchQueue.main.async { [weak self] in if self?.process === p { f() } }
         }
-        DispatchQueue.global().async {
+        DispatchQueue.global().async { [weak self] in
             var ok = false
             if (try? p.run()) != nil {
                 var buffer = Data()
-                while case let d = out.fileHandleForReading.availableData, !d.isEmpty {
+                while let d = PipeRead.wait(out.fileHandleForReading) {  // not availableData: it raises on EAGAIN (#591)
                     buffer.append(d)
                     while let nl = buffer.firstIndex(of: 10) {
                         let text = String(decoding: buffer[..<nl], as: UTF8.self)
@@ -105,7 +105,7 @@ final class SpeechModels: ObservableObject {
                 p.waitUntilExit()
                 ok = p.terminationStatus == 0
             }
-            onMain { [weak self] in
+            onMain {
                 self?.process = nil
                 end(ok)
             }

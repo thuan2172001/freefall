@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,6 +13,15 @@ from ..redact import redact
 from ..safety.gate import SENSITIVE_FIELD, SafetyGate, fast_name_ok
 
 MAX_STEPS = 40
+
+DIALOG_ANSWER = re.compile(
+    r"^(ok|okay|yes|no|cancel|continue|allow|accept|confirm|apply|replace|overwrite|retry|ignore|abort|close|done)\W*$",
+    re.I,
+)
+
+
+def _blind_dialog(el: dict) -> bool:
+    return not str(el.get("role", "")).startswith("AX") and bool(DIALOG_ANSWER.match(element_name(el)))
 
 
 class RoutineError(ValueError):
@@ -112,7 +122,7 @@ class Step:
         if len(matches) != 1:
             return None
         n, el = matches[0]
-        if el.get("enabled") is False or element_dialog(el):
+        if el.get("enabled") is False or element_dialog(el) or _blind_dialog(el):
             return None
         line = f"{self.action} #{n}"
         if self.action == "type":
@@ -183,7 +193,7 @@ class Recording:
             except ValueError:
                 self.eligible = False
                 return
-        if not el or el["role"] not in ACTIONABLE or not element_name(el) or element_dialog(el):
+        if not el or el["role"] not in ACTIONABLE or not element_name(el) or element_dialog(el) or _blind_dialog(el):
             self.steps.append(Step("plan"))  # never reuse bare coordinates or key sequences
         else:
             self.steps.append(Step(action, el["role"], element_name(el), word))

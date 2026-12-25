@@ -36,6 +36,7 @@ from time import perf_counter
 import httpx
 
 from ..providers._http import client
+from ..providers.base import ProviderError, parse_retry_after
 from .base import MalformedDecision
 from .structured import answers, levels, validate
 
@@ -169,7 +170,11 @@ class GeminiDecider:
         )
         if response.status_code in (408, 429) or response.status_code >= 500:
             # Busy, rate limited or down: a failed decider, not an answer.
-            raise RuntimeError(f"Gemini Decisions answered HTTP {response.status_code}")
+            raise ProviderError(
+                f"Gemini Decisions answered HTTP {response.status_code}",
+                status=response.status_code,
+                retry_after=parse_retry_after(response.headers.get("retry-after")),
+            )
         if response.status_code >= 400:
             raise MalformedDecision(f"Gemini Decisions answered HTTP {response.status_code}")
         try:

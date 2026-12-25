@@ -13,10 +13,13 @@ provider remembers it for later turns.
 
 from __future__ import annotations
 
+import logging
 from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, ProviderError, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
+
+log = logging.getLogger(__name__)
 
 # Reasoning tokens a mandatory-reasoning model may spend at effort "low" on
 # top of the turn's own max_tokens. Billed only when used.
@@ -70,6 +73,7 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             if self.reasoning_required or not reasoning_mandatory(exc):
                 raise
         self.reasoning_required = True
+        log.warning("openrouter: %s refused reasoning off; asking once more with low reasoning effort", self.model)
         async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
             yield text
 

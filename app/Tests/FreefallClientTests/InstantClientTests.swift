@@ -166,6 +166,7 @@ import Testing
         let poster = RecordingPoster()
         let e = Executor(mode: .background, poster: poster)
         e.preferAX = false
+        e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         e.resolveOpen = { _ in .app(path: "/System/Applications/Calculator.app") }
         e.performOpen = { t, activate in opens.calls.append((t, activate)); return nil }
         var looks = 0

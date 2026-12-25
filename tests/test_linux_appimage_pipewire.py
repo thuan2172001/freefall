@@ -20,10 +20,16 @@ PYTHON = """#!/bin/sh
 case "$*" in
   *ctypes*) [ -n "${TEST_PIPEWIRE:-}" ] ;;
   *freefall.cli*) touch "$TEST_DIR/brain.started" ;;
+  *secrets*) printf '%064d\n' 0 ;;
+  *socket*) touch "$TEST_DIR/brain.probed"; exit 1 ;;
   *) exit 1 ;;
 esac
 """
-CLIENT = '#!/bin/sh\ntouch "$TEST_DIR/client.started"\n'
+CLIENT = r"""#!/bin/sh
+touch "$TEST_DIR/client.started"
+printf '%s\n' "$@" > "$TEST_DIR/client.args"
+printf '%s' "${FREEFALL_OWNER_TOKEN:-}${FREEFALL_OWNER_BRAIN:-}" > "$TEST_DIR/client.owner"
+"""
 
 
 @pytest.fixture
@@ -86,6 +92,43 @@ def test_a_client_built_without_pipewire_is_not_checked(appdir):
 def test_the_brain_alone_does_not_need_libpipewire(appdir):
     done = run(appdir, "brain")
     assert done.returncode == 0 and (appdir / "brain.started").exists()
+
+
+def test_custom_brain_skips_default_brain_startup(appdir, monkeypatch):
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", "stale")
+    monkeypatch.setenv("FREEFALL_OWNER_BRAIN", "ws://127.0.0.1:8765/v1/session")
+    args = ("--text", "--brain", "--brain", "ws://127.0.0.1:8877/v1/session", "--fake")
+    done = run(appdir, *args, pipewire=True)
+    assert done.returncode == 0, done.stderr
+    assert (appdir / "client.args").read_text().splitlines() == list(args)
+    assert (appdir / "client.owner").read_text() == ""
+    assert not (appdir / "brain.probed").exists() and not (appdir / "brain.started").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--text", "--brain"),
+        ("--brain", "ws://127.0.0.1:8765/v1/session"),
+        ("--brain", "ws://127.0.0.1:8877/v1/session", "--brain", "ws://127.0.0.1:8765/v1/session"),
+    ],
+)
+def test_default_brain_still_starts_when_no_custom_endpoint_was_selected(appdir, args):
+    done = run(appdir, *args, pipewire=True)
+    assert done.returncode != 0 and "the brain did not start" in done.stderr
+    assert (appdir / "brain.probed").exists() and (appdir / "brain.started").exists()
+    assert not (appdir / "client.started").exists()
+
+
+def test_stop_runs_the_client_stop_command_and_starts_no_brain(appdir):
+    # public #820, #2392: `Freefall.AppImage stop` is the stop that works on
+    # every desktop. It hands "stop" to the client and starts nothing else.
+    client = appdir / "usr/bin/freefall-linux"
+    client.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$TEST_DIR/client.args"\n')
+    done = run(appdir, "stop", pipewire=True)
+    assert done.returncode == 0, done.stderr
+    assert (appdir / "client.args").read_text() == "stop\n"
+    assert not (appdir / "brain.started").exists()
 
 
 def test_the_build_marks_a_pipewire_client():

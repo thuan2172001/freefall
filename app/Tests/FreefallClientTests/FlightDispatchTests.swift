@@ -208,6 +208,17 @@ import Testing
         #expect(done == 0 && s.inFlight == nil && s.queue.isEmpty)
     }
 
+    /// Opens `gate` 50 ms from now, from a thread of its own. The stop blocks
+    /// the main thread until the gate opens; opened from a GCD global queue,
+    /// it could wait for a pool thread that a busy runner does not free, and
+    /// the whole run would stand still meanwhile.
+    static func open(_ gate: DispatchSemaphore) {
+        Thread {
+            Thread.sleep(forTimeInterval: 0.05)
+            gate.signal()
+        }.start()
+    }
+
     /// Events the dry-run executor recorded: what a real run would have posted.
     func recorded(_ s: ClientSession) -> [OSEvent] {
         (s.simulation.poster as? RecordingPoster)?.log.map(\.0) ?? []
@@ -225,7 +236,7 @@ import Testing
         s.work.async { gate.wait() }
         s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
         s.pump()
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
+        Self.open(gate)
         s.userStop()  // waits on the executor queue, so the queued click runs after the stop
         overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)  // the flight lands
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -254,7 +265,7 @@ import Testing
             s.work.async { gate.wait() }
             s.queue = [WireCommand(cmdID: "c1", line: "click 900 500", frameSeq: 1, mode: "dry-run")]
             s.pump()
-            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { gate.signal() }
+            Self.open(gate)
             stop(s)
             overlay.model.advance(pointer: .zero, now: BuddyModel.now + 2)
             try await Task.sleep(nanoseconds: 100_000_000)

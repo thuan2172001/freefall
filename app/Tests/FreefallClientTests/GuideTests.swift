@@ -248,6 +248,29 @@ final class FakeSink: PCMSink {
         while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
 
+    /// Only a guard against a hang: the stop tests wait for the line to end,
+    /// never for a fixed time, so a loaded runner just makes them slower.
+    static let lineEndTimeout: Double = 30
+
+    /// Called from a sink holding a chunk: blocks until `stop` has ended
+    /// `line`, and returns whether it did before `lineEndTimeout`.
+    static func holdUntilEnded(_ tts: OpenAISpeech?, line: Int) -> Bool {
+        let end = Date().addingTimeInterval(lineEndTimeout)
+        while tts?.current(line) ?? true {
+            if Date() >= end { return false }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        return true
+    }
+
+    /// Runs the stop side of a stop test on a thread of its own. The held
+    /// sink blocks the worker's thread until `stop` has run; queued on a GCD
+    /// global queue instead, `stop` can wait for a pool thread that a busy
+    /// runner only frees once the hold gives up.
+    static func onOwnThread(_ body: @escaping @Sendable () -> Void) {
+        Thread(block: body).start()
+    }
+
     @Test func cloudVoiceStreamsAndStartsOnTheFirstChunk() async throws {
         let sink = FakeSink()
         let reqs = Box<[URLRequest]>([])
@@ -267,6 +290,95 @@ final class FakeSink: PCMSink {
         #expect(body?["model"] as? String == OpenAISpeech.model && body?["voice"] as? String == "nova")
         #expect(body?["response_format"] as? String == "pcm" && body?["input"] as? String == "Search is at the top.")
         #expect(body?["speed"] as? Double == 1.0)
+    }
+
+    /// Stop lands while the first chunk is still being handed to the player,
+    /// and a new line starts at once: the old chunk finishes before the flush,
+    /// the new line plays after it, and nothing else of the old line plays.
+    @Test func stopDuringPlaybackNeverMixesInTheOldLine() async {
+        final class SlowSink: PCMSink {
+            let entered = DispatchSemaphore(value: 0)
+            weak var tts: OpenAISpeech?
+            private let lock = NSLock()
+            private var log: [String] = []
+            private var held = false
+            var events: [String] { lock.lock(); defer { lock.unlock() }; return log }
+            private func add(_ e: String) { lock.lock(); log.append(e); lock.unlock() }
+            func play(_ pcm: Data) {
+                lock.lock(); let first = !held; held = true; lock.unlock()
+                if first {
+                    // Hold the first chunk until `stop` has ended the line, so
+                    // the second old chunk cannot reach the sink first.
+                    entered.signal()
+                    _ = GuideTests.holdUntilEnded(tts, line: 0)
+                }
+                add("play \(pcm.first ?? 0)")
+            }
+            func flush() { add("flush") }
+        }
+        let sink = SlowSink()
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { req in
+            let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+            // Two chunks of the old line in one piece, one of the new.
+            let pcm = body.contains("old") ? Data(repeating: 1, count: 9_600) : Data(repeating: 2, count: 4_800)
+            return AsyncThrowingStream { $0.yield(pcm); $0.finish() }
+        })
+        sink.tts = tts
+        tts.speak("old")
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            GuideTests.onOwnThread {
+                sink.entered.wait()
+                tts.stop()
+                tts.speak("new")
+                done.resume()
+            }
+        }
+        await waitUntil({ sink.events.contains("play 2") }, timeout: Self.lineEndTimeout)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        #expect(sink.events == ["play 1", "flush", "play 2"])
+    }
+
+    /// `stop` ends the line before it waits for the chunk still in the sink.
+    /// Ended only once that chunk was done, the worker could take the output
+    /// lock again first (NSLock is not fair) and play one more old chunk.
+    @Test func stopEndsTheLineWhileAChunkIsStillPlaying() async {
+        final class HeldSink: PCMSink {
+            let entered = DispatchSemaphore(value: 0)
+            weak var tts: OpenAISpeech?
+            private let lock = NSLock()
+            private var log: [String] = []
+            private var ended: Bool?
+            var events: [String] { lock.lock(); defer { lock.unlock() }; return log }
+            var endedWhilePlaying: Bool? { lock.lock(); defer { lock.unlock() }; return ended }
+            func play(_ pcm: Data) {
+                let first = events.isEmpty
+                if first {
+                    entered.signal()
+                    // `stop` waits for this chunk, so the line ends here only
+                    // if `stop` ends it before it waits.
+                    let ended = GuideTests.holdUntilEnded(tts, line: 0)
+                    lock.lock(); self.ended = ended; lock.unlock()
+                }
+                lock.lock(); log.append("play \(pcm.first ?? 0)"); lock.unlock()
+            }
+            func flush() { lock.lock(); log.append("flush"); lock.unlock() }
+        }
+        let sink = HeldSink()
+        let tts = OpenAISpeech(key: "k", sink: sink, fetch: { _ in
+            AsyncThrowingStream { $0.yield(Data(repeating: 1, count: 9_600)); $0.finish() }
+        })
+        sink.tts = tts
+        tts.speak("old")
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            GuideTests.onOwnThread {
+                sink.entered.wait()
+                tts.stop()
+                done.resume()
+            }
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(sink.endedWhilePlaying == true)
+        #expect(sink.events == ["play 1", "flush"])
     }
 
     @Test func stopCancelsCloudPlayback() async {

@@ -290,7 +290,8 @@ public final class OverlayController {
         model.advance(pointer: pointer)
         drawing.step(pointer: pointer, now: model.pose.time)
         // Clicks pass through except over a pill.
-        let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
+        let yields = model.confirm == nil && OwnWindows.pillYields
+        let pill = yields ? nil : model.pillRect?.insetBy(dx: -2, dy: -2)
         // The pill takes clicks once the pointer reaches it, so drive mode
         // treats it as a window on top even while the panel lets clicks through.
         OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])

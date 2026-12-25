@@ -9,12 +9,14 @@ no pointer moves and nothing is typed into a real app.
 """
 
 import asyncio
+import os
 import subprocess
+import sys
 
 import pytest
 
 from freefall.act import focus
-from freefall.act.focus import MacFrontApp, bring_to_front, make_front_app
+from freefall.act.focus import MacFrontApp, WindowsFrontApp, bring_to_front, make_front_app
 from freefall.brain import loop
 from freefall.brain.loop import TARGET_NOT_IN_FRONT, sends_keys
 from freefall.commands import parse_line
@@ -260,6 +262,8 @@ def test_p1_a_dialog_in_front_with_a_click_pending_asks_and_no_sends_nothing(lin
         "com.apple.coreservices.uiagent",
         "com.apple.UserNotificationCenter",
         "com.apple.LocalAuthentication.UIAgent",
+        "CredentialUIBroker.exe",  # Windows Security's credential prompt
+        "consent.exe",  # User Account Control
         None,  # unreadable
     ],
 )
@@ -846,11 +850,34 @@ def test_mac_front_pid_is_none_when_lsappinfo_fails(monkeypatch):
     assert MacFrontApp().front_pid() is None
 
 
-def test_only_macos_has_a_front_app_reader(monkeypatch):
-    monkeypatch.setattr(focus.sys, "platform", "win32")
+def test_macos_and_windows_have_a_front_app_reader(monkeypatch):
+    monkeypatch.setattr(focus.sys, "platform", "linux")
     assert make_front_app() is None
+    monkeypatch.setattr(focus.sys, "platform", "win32")
+    assert isinstance(make_front_app(), WindowsFrontApp)  # loads no DLL until it is used
     monkeypatch.setattr(focus.sys, "platform", "darwin")
     assert isinstance(make_front_app(), MacFrontApp)
+
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="reads the real Windows desktop")
+
+
+@windows_only
+def test_windows_names_a_process_by_its_executable():
+    assert WindowsFrontApp().bundle_id(os.getpid()) == os.path.basename(sys.executable).lower()
+    assert WindowsFrontApp().bundle_id(0) is None  # the idle process cannot be opened
+
+
+@windows_only
+def test_windows_front_pid_is_a_running_process_or_none():
+    pid = WindowsFrontApp().front_pid()  # None on a desktop with no foreground window (a CI runner)
+    assert pid is None or WindowsFrontApp().bundle_id(pid) is not None
+
+
+@windows_only
+def test_windows_refuses_to_activate_a_process_without_a_window():
+    assert WindowsFrontApp().activate(0) is False
+    assert WindowsFrontApp().open_app(os.getpid()) is False  # no bundle id to open by: fails closed
 
 
 # ------------------------------------------------ activation fallback
@@ -947,3 +974,211 @@ def test_mac_app_name_reads_a_printable_display_name(monkeypatch, out, name):
     calls = fake_mac(monkeypatch, out)
     assert MacFrontApp().app_name(4242) == name
     assert calls == [[focus.LSAPPINFO, "info", "-only", "name", "#4242"]]
+
+
+# ------------------------------------------------ Windows: WindowsFrontApp through the brain
+# The real WindowsFrontApp, driven against a fake user32/kernel32 (no DLL is
+# loaded, no window moves, nothing is typed): the approved keyboard line is
+# sent only once the target's window was read back in front, right before the
+# send; otherwise it is refused with a message and no key is sent.
+class FakeUser32:
+    """A desktop of top-level windows, top of the z-order first. `obeys`:
+    SetForegroundWindow moves the foreground (False: Windows' foreground lock
+    keeps it where it is). `returns`: what SetForegroundWindow returns, which
+    is not trusted (Windows can report success and only flash the taskbar).
+    `then`: after a SetForegroundWindow call, the pids the next foreground reads
+    return, one per read (a window that came forward on its own)."""
+
+    def __init__(self, windows, foreground, obeys=True, returns=True):
+        self.windows = windows  # [(hwnd, pid, thread, visible, iconic)]
+        self.foreground = foreground
+        self.obeys = obeys
+        self.returns = returns
+        self.then: list[int] = []
+        self.pending: list[int] = []
+        self.set_foreground: list[int] = []
+        self.restored: list[int] = []
+        self.attached: list[tuple[int, int, bool]] = []
+
+    def _win(self, hwnd):
+        return next(w for w in self.windows if w[0] == hwnd)
+
+    def GetForegroundWindow(self):
+        if self.pending:
+            pid = self.pending.pop(0)
+            return next(w[0] for w in self.windows if w[1] == pid)
+        return self.foreground
+
+    def GetWindowThreadProcessId(self, hwnd, pid_ref):
+        _, pid, thread, _, _ = self._win(hwnd)
+        if pid_ref is not None:
+            pid_ref._obj.value = pid
+        return thread
+
+    def EnumWindows(self, visit, lparam):
+        for w in self.windows:
+            if not visit(w[0], lparam):
+                return 0
+        return 1
+
+    def IsWindowVisible(self, hwnd):
+        return self._win(hwnd)[3]
+
+    def GetWindow(self, hwnd, cmd):
+        assert cmd == focus.GW_OWNER
+        return None  # top-level, unowned
+
+    def IsIconic(self, hwnd):
+        return self._win(hwnd)[4]
+
+    def ShowWindow(self, hwnd, cmd):
+        assert cmd == focus.SW_RESTORE
+        self.restored.append(hwnd)
+
+    def AttachThreadInput(self, me, theirs, attach):
+        self.attached.append((me, theirs, bool(attach)))
+        return 1
+
+    def SetForegroundWindow(self, hwnd):
+        self.set_foreground.append(hwnd)
+        if self.obeys:
+            self.foreground = hwnd
+        self.pending = list(self.then)
+        return 1 if self.returns else 0
+
+
+class FakeKernel32:
+    def __init__(self, exes):
+        self.exes = exes
+
+    def GetCurrentThreadId(self):
+        return 7  # the CLI's own thread
+
+    def OpenProcess(self, access, inherit, pid):
+        return pid if pid in self.exes else None
+
+    def QueryFullProcessImageNameW(self, handle, flags, buf, size_ref):
+        buf.value = self.exes[handle]
+        return 1
+
+    def CloseHandle(self, handle):
+        return 1
+
+
+T_HWND, TERM_HWND, OTHER_HWND = 0x10, 0x20, 0x30
+WIN_EXES = {
+    TARGET: r"C:\Windows\System32\notepad.exe",
+    TERMINAL: r"C:\Program Files\WindowsApps\WindowsTerminal.exe",
+    OTHER: r"C:\Windows\System32\CredentialUIBroker.exe",
+}
+
+
+class WinDesktop:
+    """The `front` the CLI test brain moves (`cli_brain`: the user switching to
+    the terminal to answer) mapped onto the fake foreground window."""
+
+    def __init__(self, user32):
+        self.user32 = user32
+
+    @property
+    def front(self):
+        hwnd = self.user32.foreground
+        return self.user32._win(hwnd)[1] if hwnd else None
+
+    @front.setter
+    def front(self, pid):
+        self.user32.foreground = next(w[0] for w in self.user32.windows if w[1] == pid)
+
+
+def windows_brain(monkeypatch, *, target_visible=True, target_iconic=False, obeys=True, returns=True):
+    from ctypes import wintypes
+    from types import SimpleNamespace
+    import ctypes
+
+    no_wait(monkeypatch)
+    user32 = FakeUser32(
+        [
+            (TERM_HWND, TERMINAL, 2, True, False),
+            (T_HWND, TARGET, 1, target_visible, target_iconic),
+            (OTHER_HWND, OTHER, 3, True, False),
+        ],
+        foreground=T_HWND,
+        obeys=obeys,
+        returns=returns,
+    )
+    fake = SimpleNamespace(
+        ctypes=ctypes, wintypes=wintypes, user32=user32, kernel32=FakeKernel32(WIN_EXES), enum_proc=lambda f: f
+    )
+    monkeypatch.setattr(focus, "_win32", lambda: fake)
+    desktop = WinDesktop(user32)
+    brain, sink, ks, sent_front = cli_brain(desktop)
+    brain.front_app = WindowsFrontApp()
+    printed: list[str] = []
+    brain.print = printed.append
+    return brain, sink, ks, sent_front, user32, printed
+
+
+@pytest.mark.parametrize("iconic", [False, True])
+def test_windows_refocus_brings_the_target_back_before_the_approved_key(monkeypatch, iconic):
+    brain, sink, ks, sent_front, user32, printed = windows_brain(monkeypatch, target_iconic=iconic)
+    t = dispatch(brain, "press return")
+    # The prompt was answered in the terminal; the target's window was brought
+    # back (restored if minimized) through the foreground thread's input, and
+    # the key went to it.
+    assert user32.set_foreground == [T_HWND]
+    assert user32.restored == ([T_HWND] if iconic else [])
+    assert user32.attached == [(7, 2, True), (7, 2, False)]  # attached to the terminal's thread, then detached
+    assert sink.sent == [("press return", False)] and sent_front == [TARGET]
+    assert "error" not in t.extra and not ks.stopped
+    assert not any("REFUSED" in p for p in printed)
+
+
+@pytest.mark.parametrize(
+    ("why", "kw"),
+    [
+        ("foreground lock: SetForegroundWindow fails", {"obeys": False, "returns": False}),
+        ("reports success, foreground does not move", {"obeys": False, "returns": True}),
+        ("target has no visible window", {"target_visible": False}),
+    ],
+)
+def test_windows_refocus_failure_refuses_the_key_with_a_message(monkeypatch, why, kw):
+    brain, sink, ks, sent_front, user32, printed = windows_brain(monkeypatch, **kw)
+    t = dispatch(brain, "press return")
+    # No key is sent to whatever app is in front (the terminal).
+    assert sink.sent == [] and sent_front == []
+    assert t.extra["error"] == TARGET_NOT_IN_FRONT
+    assert "  REFUSED press line: target app is not in front; nothing was typed" in printed
+    assert ks.stopped  # the run stops: the lines after it assumed it ran
+    # The attachment never outlives the call.
+    assert all(a for *_, a in user32.attached[::2]) and all(not a for *_, a in user32.attached[1::2])
+
+
+def test_windows_another_window_in_front_right_before_the_send_refuses_the_key(monkeypatch):
+    # The target is brought back and read back in front, then a credential
+    # prompt comes forward before the key is sent: the last read, right
+    # before the send, refuses it.
+    brain, sink, ks, sent_front, user32, printed = windows_brain(monkeypatch)
+    user32.then = [TARGET, OTHER]  # bring_to_front's read back, then the read before the send
+    t = dispatch(brain, 'type "hello"')
+    assert user32.set_foreground == [T_HWND]
+    assert sink.sent == [] and sent_front == []
+    assert t.extra["error"] == TARGET_NOT_IN_FRONT and ks.stopped
+    assert any("REFUSED type line: target app is not in front" in p for p in printed)
+
+
+def test_windows_bundle_id_is_the_executable_name(monkeypatch):
+    windows_brain(monkeypatch)
+    app = WindowsFrontApp()
+    assert app.bundle_id(TARGET) == "notepad.exe"
+    assert app.bundle_id(OTHER) == "credentialuibroker.exe"  # in ADOPT_NEVER
+    assert app.bundle_id(999) is None  # cannot be opened
+    assert app.open_app(TARGET) is False  # no bundle id to open by: fails closed
+
+
+def test_windows_front_pid_fails_closed_when_user32_fails(monkeypatch):
+    def broken():
+        raise OSError("user32 not available")
+
+    monkeypatch.setattr(focus, "_win32", broken)
+    app = WindowsFrontApp()
+    assert app.front_pid() is None and app.activate(TARGET) is False and app.bundle_id(TARGET) is None

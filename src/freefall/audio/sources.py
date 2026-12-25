@@ -8,6 +8,7 @@ import asyncio
 import os
 import wave
 from pathlib import Path
+from time import monotonic
 from typing import AsyncIterator
 
 CHUNK_MS = 30
@@ -19,6 +20,8 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
         if w.getsampwidth() != 2:
             raise ValueError("only 16-bit PCM WAV is supported")
         rate = w.getframerate()
+        if rate <= 0:
+            raise ValueError("WAV sample rate must be positive")
         ch = w.getnchannels()
         frames = w.getnframes()
         data = w.readframes(frames)
@@ -88,10 +91,14 @@ async def wav_chunks(
         if exc.filename == str(source):
             exc.filename = str(path)
         raise
-    step = rate * chunk_ms // 1000 * 2
+    # At least one sample: below 34 Hz a 30 ms chunk rounds down to none.
+    step = max(1, rate * chunk_ms // 1000) * 2
+    started = monotonic() if realtime else 0.0
     for i in range(0, len(pcm), step):
         if realtime:
-            await asyncio.sleep(chunk_ms / 1000)
+            # Include consumer time and pace the final chunk by its actual sample count.
+            deadline = started + min(i + step, len(pcm)) / (2 * rate)
+            await asyncio.sleep(max(0.0, deadline - monotonic()))
         yield pcm[i : i + step], rate
 
 

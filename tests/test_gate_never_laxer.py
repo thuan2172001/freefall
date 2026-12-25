@@ -11,6 +11,7 @@ from pathlib import Path
 
 from freefall.safety.gate import (
     DENY_TEXT,
+    READINGS_SEP,
     normalize_for_deny,
     normalize_for_deny_v1,
     prose_start,
@@ -20,6 +21,12 @@ from freefall.safety.gate import (
 )
 
 FIXTURE = Path(__file__).resolve().parents[1] / "clients/brain/gate/tests/fixtures/gate_cases.json"
+
+
+def test_normalization_keeps_shell_escapes_and_both_dollar_quotes():
+    assert normalize_for_deny(r"""s'u'd\o${IFS}ls""") == "sudo ls"
+    assert normalize_for_deny(r"""$'\x73'udo ls""") == "sudo ls"
+    assert normalize_for_deny('$"sh" -c').split(READINGS_SEP) == ["$sh -c", "sh -c"]
 
 
 def test_the_deny_check_is_never_laxer_than_mains_reading():

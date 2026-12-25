@@ -35,6 +35,9 @@ pub const TEXT_KEYS: &[&str] = &[
     "ancestor",
     "dialog",
 ];
+/// Password field roles (macOS AXSecureTextField, AT-SPI password text):
+/// listed by role and frame only.
+pub const SECURE_ROLES: &[&str] = &["AXSecureTextField", "password text", "password"];
 /// The open menu, popover, sheet or dialog an element sits in.
 pub const LAYERS: &[&str] = &["menu", "popover", "sheet", "dialog"];
 
@@ -220,7 +223,14 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         for (k, v) in [("x", x), ("y", y), ("w", ew), ("h", eh)] {
             el.insert(k.into(), Value::from(v));
         }
-        for k in TEXT_KEYS {
+        // A password field is listed by role and frame only, so the gate can
+        // name it; whatever text a client sent with it is dropped.
+        let keys: &[&str] = if SECURE_ROLES.contains(&role.as_str()) {
+            &[]
+        } else {
+            TEXT_KEYS
+        };
+        for k in keys {
             if let Some(v) = clean_text(e.get(*k)) {
                 el.insert((*k).into(), Value::String(v));
             }

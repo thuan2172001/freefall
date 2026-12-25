@@ -29,7 +29,9 @@ parser has the element table the model was shown (`elements=`); the id must
 be in it. They carry no coordinates: the client acts on the element itself. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
 numbers, `click(10, 20)` and smart quotes are accepted. Prose lines that do
-not start with a verb are ignored (kept in `LineParser.prose`).
+not start with a verb are ignored (kept in `LineParser.prose`). A reasoning
+model's inline thinking (`<think>` to `</think>`) is skipped whole: the lines
+written inside it never run.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from typing import Any, Union
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
 from .open_links import link_error
+from .typed_text import remember as remember_typed
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
@@ -111,6 +114,10 @@ STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
+# How many lines one act call may carry. Every caller that hands lines to the
+# brain goes through SessionBrain.raw, so the cap lives here and each caller
+# reads the same number instead of carrying its own.
+MAX_ACT_LINES = 12
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
 MAX_LABEL_CHARS = 120
@@ -350,6 +357,7 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
     else:
         args["text"] = text
+        remember_typed(text)  # written down only as its length (typed_text.py)
         line = f"type #{n} {quote(text)}"
     return Command(kind, args, line, index, source=raw if raw != line else None)
 
@@ -434,6 +442,8 @@ def parse_line(
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
             if error := link_error(text):
                 return bad(error)
+        if verb == "type":
+            remember_typed(text)  # written down only as its length (typed_text.py)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -626,6 +636,25 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+# A reasoning model's thinking, when the reply text carries it between
+# THINK_OPEN and THINK_CLOSE instead of a separate reasoning field: a model
+# that writes both tags itself (Qwen3 in thinking mode) on a server that does
+# not split the thinking out (vLLM started without a reasoning parser, LM
+# Studio when reasoning is not separated), or a host that returns the whole
+# output. There the model talks to itself: it drafts lines for later turns,
+# writes lines it then decides against, and writes done before anything is
+# done. None of that is its reply.
+# Not covered: a chat template that puts THINK_OPEN in the prompt (DeepSeek
+# R1, QwQ-32B). Such a reply starts inside the thinking and carries only
+# THINK_CLOSE; its lines have run by the time that tag arrives, so it is read
+# as before.
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+THINK_UNCLOSED = (
+    "the reply ended inside this thinking block, so nothing after it ran. Keep the thinking short, "
+    f"close it with {THINK_CLOSE}, then write the command lines"
+)
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.
@@ -639,6 +668,7 @@ class LineParser:
     buffer: str = ""
     count: int = 0
     in_fence: bool = False
+    thinking: bool = field(default=False, init=False)  # inside a thinking block (THINK_OPEN): not the reply
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
@@ -661,9 +691,25 @@ class LineParser:
 
     def flush(self) -> list[Parsed]:
         line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        out = self._line(line) if line.strip() else []
+        if self.thinking:
+            # The reply ended inside its thinking (cut off at the output
+            # limit, or never closed). Nothing of the block ran; the model is
+            # told why, like for any other line it cannot use.
+            self.thinking = False
+            out.append(Rejected(raw=THINK_OPEN, reason=THINK_UNCLOSED, index=self.count))
+            self.count += 1
+        return out
 
     def _line(self, line: str) -> list[Parsed]:
+        while self.thinking or line.lstrip().startswith(THINK_OPEN):
+            # Thinking is skipped whole: not run, not rejected, not prose.
+            # Text after the closing tag on the same line is read as a line.
+            end = line.find(THINK_CLOSE)
+            self.thinking = end < 0
+            if self.thinking:
+                return []
+            line = line[end + len(THINK_CLOSE) :]
         stripped = line.strip()
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence

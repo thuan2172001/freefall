@@ -263,6 +263,40 @@ import Testing
         #expect(Disclosure.menuBarTitle(capture: .app, targetApp: "Safari", recipients: ["OpenAI"]) == "Safari → OpenAI")
     }
 
+    /// Public #2045: a local planner with cloud speech-to-text read "Screen →
+    /// OpenAI", the same as a cloud planner.
+    @Test func cloudSpeechToTextAloneNamesTheVoice() {
+        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceOnly: true) == "Voice → OpenAI")
+        #expect(Disclosure.menuBarTitle(capture: .screen, targetApp: nil, recipients: ["OpenAI"], active: false, voiceOnly: true)
+            == "Voice shared with OpenAI when you talk")
+        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], voiceOnly: true)
+            == "Sending your voice to OpenAI; your screen and app text stay on this Mac")
+        #expect(Disclosure.indicator(capture: .screen, targetApp: nil, recipients: ["OpenAI"], active: false, voiceOnly: true)
+            == "Your voice is shared with OpenAI when you talk; your screen and app text stay on this Mac")
+        #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI"], voiceOnly: true)
+            == "Private: only Safari, and it stays on this Mac; sending your voice to OpenAI")
+        #expect(Disclosure.indicator(capture: .app, targetApp: "Safari", recipients: ["OpenAI"], active: false, voiceOnly: true)
+            == "Private: only Safari, and it stays on this Mac; your voice is shared with OpenAI when you talk")
+        #expect(Disclosure.menuBarTitle(capture: .app, targetApp: nil, recipients: ["OpenAI"], voiceOnly: true) == "Private: no app picked")
+    }
+
+    /// Anything else that could go out, or is not known, keeps the full sentence.
+    @Test func voiceOnlyNeedsTheBrainsWordAndNothingElseGoingOut() {
+        let stt = "openai:gpt-4o-mini-transcribe"
+        func only(_ names: [String] = ["OpenAI"], stt: String? = stt, screenLocal: Bool? = true,
+                  live: Bool = false, cloudReplies: Bool = false) -> Bool {
+            Disclosure.onlyVoiceLeaves(recipients: names, stt: stt, screenLocal: screenLocal, live: live, cloudReplies: cloudReplies)
+        }
+        #expect(only())
+        #expect(!only(screenLocal: nil), "an older brain does not say")
+        #expect(!only(screenLocal: false), "a hosted planner, safety check or pointer")
+        #expect(!only(live: true), "Live streams the screen")
+        #expect(!only(cloudReplies: true), "the cloud voice gets the reply text")
+        #expect(!only(["Anthropic", "OpenAI"]), "the app's settings name another company")
+        #expect(!only([], stt: nil) && !only([], stt: "off"), "nothing leaves: the all-local sentence")
+        #expect(!only([], stt: "whisper-local"))
+    }
+
     @Test func sessionCreateCarriesCaptureAndConfirmations() throws {
         let d = DisplayInfo(id: 1, widthPt: 100, heightPt: 100, scale: 2, originX: 0, originY: 0)
         let screen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(

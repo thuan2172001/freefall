@@ -112,7 +112,7 @@ def test_a_click_on_a_rust_text_field_names_the_focus(monkeypatch, role):
     ran, asked = run(monkeypatch, [search], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
     assert asked == [f'press return (the focused element is {role} "Search", where Return may send)'], asked
     # A form field: the focus is named too (not unknown), and Return into it
-    # may submit, so it asks whatever the score (dev #353).
+    # may submit, so it asks whatever the score.
     name = el(3, role, "Name", 2, 50, w=60)
     ran, asked = run(monkeypatch, [name], ['click 10 54\ntype "Bob Smith"\npress return\ndone "x"\n'])
     assert asked == [f'press return (the focused element is {role} "Name", where Return may send)'], asked

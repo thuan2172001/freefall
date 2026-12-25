@@ -7,7 +7,8 @@
 //! release build must finish in a few ms at the cap.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use freefall_gate::agent::{agent_search, starts_freefall_agent};
 use freefall_gate::deny::{deny_text, normalize_for_deny, windows_asks, windows_deny_text};
@@ -36,21 +37,46 @@ fn ms(check: Check, text: &str, runs: usize) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Best of `runs` for each text, the runs taken in turn: a burst of other
+/// work on the machine slows both texts alike instead of only the bigger one.
+fn ms_pair(check: Check, small: &str, big: &str, runs: usize) -> (f64, f64) {
+    (0..runs).fold((f64::INFINITY, f64::INFINITY), |(s, b), _| {
+        (s.min(ms(check, small, 1)), b.min(ms(check, big, 1)))
+    })
+}
+
 /// Best-of runs for each try: a pair or a cap time fails only when every
 /// try fails (other work on the machine makes single timings noisy).
 const TRIES: [usize; 3] = [5, 15, 31];
+/// A pair or a cap time fails when every try of the first round fails, as
+/// before, and every try of at least one of the next two rounds fails too,
+/// each after a longer pause: load that lasts through one round (public
+/// #432: a busy CI runner) seldom lasts into the next. A pair that passes
+/// the first round returns at once, so a passing case costs what it did,
+/// and a real super-linear search is caught about as often as before.
+const ROUNDS: u32 = 3;
+const PAUSE: Duration = Duration::from_millis(250);
 
-/// The two timings when the bigger text grows faster than linear on every try.
+/// True when `fails` holds on every try of the first round and of at least
+/// one later round.
+fn fails_again(mut fails: impl FnMut(usize) -> bool) -> bool {
+    let mut round = |n: u32| {
+        sleep(PAUSE * n);
+        TRIES.iter().all(|&runs| fails(runs))
+    };
+    round(0) && (1..ROUNDS).any(round)
+}
+
+/// The two timings of the last failing try when the bigger text grows
+/// faster than linear (see [`fails_again`]).
 fn grows(check: Check, small: &str, big: &str) -> Option<(f64, f64)> {
-    let mut last = None;
-    for runs in TRIES {
-        let (s, b) = (ms(check, small, runs), ms(check, big, runs));
-        if !(b > FLOOR_MS && b > MAX_RATIO * s.max(FLOOR_MS / 2.0)) {
-            return None;
-        }
-        last = Some((s, b));
-    }
-    last
+    let mut last = (0.0, 0.0);
+    let failed = fails_again(|runs| {
+        let (s, b) = ms_pair(check, small, big, runs);
+        last = (s, b);
+        b > FLOOR_MS && b > MAX_RATIO * s.max(FLOOR_MS / 2.0)
+    });
+    failed.then_some(last)
 }
 
 /// The prefix and as many whole units as fit in `length` characters.
@@ -124,7 +150,7 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
                 if at_cap > worst.0 {
                     worst = (at_cap, label.clone());
                 }
-                if !cfg!(debug_assertions) && TRIES.iter().all(|&runs| ms(check, &cap_text, runs) > CAP_MS) {
+                if !cfg!(debug_assertions) && fails_again(|runs| ms(check, &cap_text, runs) > CAP_MS) {
                     slow.push(format!("{label}: {at_cap:.1} ms at the cap"));
                 }
             }
@@ -132,6 +158,33 @@ fn every_deny_pattern_stays_linear_on_adversarial_repeats() {
     }
     eprintln!("slowest at the cap: {:.2} ms, {}", worst.0, worst.1);
     assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
+/// Quadratic on purpose: every character against every other one.
+fn quadratic(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut same = 0usize;
+    for &x in b {
+        for &y in b {
+            same += usize::from(std::hint::black_box(x == y));
+        }
+    }
+    std::hint::black_box(same) == 0
+}
+
+/// The pauses, rounds and interleaving above must not hide real growth. The
+/// text triples here, so a quadratic grows 9x against the 3x limit and
+/// noise on a busy machine cannot bring it under (doubling gives 4x, close
+/// enough to 3x that a loaded run can read under it on one try).
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing: make ci-rust and test-gate-parity run it with --release"
+)]
+fn the_growth_check_still_catches_a_quadratic_search() {
+    let (small, big) = ("a".repeat(1500), "a".repeat(4500));
+    let grown = grows(quadratic, &small, &big);
+    assert!(grown.is_some(), "a quadratic search passed the growth check");
 }
 
 /// The backtrack limit is an error, which denies: none of these may hit it,

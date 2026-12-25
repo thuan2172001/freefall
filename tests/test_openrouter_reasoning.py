@@ -90,3 +90,22 @@ def test_a_second_refusal_is_raised_not_looped():
 def test_a_500_mentioning_reasoning_is_not_retried():
     with pytest.raises(ProviderError):
         run(provider(), [httpx.Response(500, json=MANDATORY)])
+
+
+def test_the_retry_is_logged_without_the_key(caplog):
+    with caplog.at_level("WARNING", logger="freefall.providers.openrouter"):
+        run(provider("test/model"), [httpx.Response(400, json=MANDATORY), sse("done")])
+    lines = [r.getMessage() for r in caplog.records if r.name == "freefall.providers.openrouter"]
+    assert lines == ["openrouter: test/model refused reasoning off; asking once more with low reasoning effort"]
+    assert "sk-or-test" not in caplog.text
+
+
+def test_a_refusal_after_text_is_not_retried():
+    # An error event after a line went out must not send the turn again.
+    late = 'data: {"choices": [{"delta": {"content": "click 1"}}]}\n\n' + (
+        'data: {"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled."}}\n\n'
+    )
+    replies = [httpx.Response(200, text=late, headers={"content-type": "text/event-stream"}), sse("click 1")]
+    with pytest.raises(ProviderError, match="(?i)reasoning is mandatory"):
+        run(provider(), replies)
+    assert len(replies) == 1

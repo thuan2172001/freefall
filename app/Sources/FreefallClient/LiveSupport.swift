@@ -32,7 +32,8 @@ public enum AXSearch {
     }
 
     /// Password fields (NSSecureTextField reports role AXTextField with
-    /// subrole AXSecureTextField) are never listed, so their values never leave.
+    /// subrole AXSecureTextField) are listed by role and frame only, so their
+    /// names and values never leave.
     public static func isSecure(role: String, subrole: String) -> Bool {
         ElementContext.isSecure(role: role, subrole: subrole)
     }
@@ -78,13 +79,18 @@ public enum AXSearch {
             // or sheet inside a dialog).
             if !isRoot, transient.contains(where: { CFEqual($0.node.element, n.element) }) { continue }
             let role = n.role, subrole = n.subrole
-            if isSecure(role: role, subrole: subrole) { continue }  // and nothing under it
+            if isSecure(role: role, subrole: subrole) {
+                // Listed by role and frame only (never a name or value), so
+                // the brain's gate can tell a click or typing lands in a
+                // password field; nothing under it is walked.
+                if let f = n.frame, f.width > 1, f.height > 1, let r = shotRect(f, m) {
+                    out.append((n, AXElementInfo(role: "AXSecureTextField", x: r.x, y: r.y, w: r.w, h: r.h)))
+                }
+                continue
+            }
             let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
             let title = n.title, label = n.label
-            if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1,
-               let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
-                                                                     min(f.maxY, m.display.y + m.display.heightPt - 0.5))
-            {
+            if roles.contains(role), let f = n.frame, f.width > 1, f.height > 1, let r = shotRect(f, m) {
                 let id = n.identifier
                 let placeholder = n.string("AXPlaceholderValue") ?? ""
                 let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
@@ -94,7 +100,7 @@ public enum AXSearch {
                     let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
                     out.append((n, AXElementInfo(role: reportedRole(role: role, subrole: subrole), title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
                                                  id: id.nilIfEmpty, value: value.nilIfEmpty,
-                                                 x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y),
+                                                 x: r.x, y: r.y, w: r.w, h: r.h,
                                                  help: help.nilIfEmpty, ancestor: unnamed ? ancestor.nilIfEmpty : nil,
                                                  dialog: dialog.nilIfEmpty, layer: layer)))
                 }
@@ -108,6 +114,15 @@ public enum AXSearch {
             }
         }
         return (a.localizedName, out)
+    }
+
+    /// An AX frame (global points) in screenshot pixels, clipped to the
+    /// display; nil when its top-left is off the frame.
+    static func shotRect(_ f: CGRect, _ m: Mapping) -> (x: Int, y: Int, w: Int, h: Int)? {
+        guard let p0 = m.toShot(f.minX, f.minY),
+              let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5), min(f.maxY, m.display.y + m.display.heightPt - 0.5))
+        else { return nil }
+        return (p0.x, p0.y, max(1, p1.x - p0.x), max(1, p1.y - p0.y))
     }
 
     /// The app's open menus, popovers, sheets and dialogs, found cheaply
@@ -201,7 +216,9 @@ public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
-    var started = false
+    /// Setup, scheduling and flushing never overlap: a node is attached before
+    /// it is connected, and scheduling on it in between crashes.
+    private let lock = NSLock()
     public var onLevel: ((Double) -> Void)?
 
     public init() {}
@@ -215,27 +232,33 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine == nil {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: format)
+        }
+        // Core Audio can stop the engine after a hardware format change
+        // while leaving its nodes attached and connected.
+        if !engine.isRunning {
+            node.stop()
             do { try engine.start() } catch { return }
-            node.play()
-            started = true
         }
         node.scheduleBuffer(buf)
+        if !node.isPlaying { node.play() }
     }
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
-        guard started else { return }
-        node.stop()
-        node.play()
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine != nil { node.stop() }
     }
 
     public func stop() {
-        guard started else { return }
-        node.stop()
+        lock.lock()
+        defer { lock.unlock() }
+        if node.engine != nil { node.stop() }
         engine.stop()
-        started = false
     }
 }

@@ -1,4 +1,4 @@
-"""Return in a focused chat box asks on a planner turn (dev #353).
+"""Return in a focused chat box asks on a planner turn.
 
 Once a planner turn clicked a text field, the brain knew the focus, so the
 "focused element is unknown" floor no longer applied, "Message" has no risk

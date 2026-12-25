@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value};
 
-use freefall_pycompat::text::{len, prefix, repr, round};
+use freefall_pycompat::text::{len, round};
 
 use crate::keys::{MODIFIERS, flags_for, key_code};
 use crate::mapping::Mapping;
@@ -114,10 +114,10 @@ impl OsEvent {
                 self.dx,
                 self.dy
             ),
+            // A chunk of typed text: printed as its length only.
             "unicode" => {
-                let t = self.text.as_deref().unwrap_or("");
-                let more = if len(t) > 40 { "..." } else { "" };
-                format!("unicode({}{more})", repr(prefix(t, 40)))
+                let n = len(self.text.as_deref().unwrap_or(""));
+                format!("unicode({n} char{})", if n == 1 { "" } else { "s" })
             }
             "sleep" => format!("sleep({}ms)", self.ms),
             other => other.to_string(),

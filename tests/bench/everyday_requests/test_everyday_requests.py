@@ -14,6 +14,7 @@ failing fails this test until RECORDED and docs/bench-everyday.md say so.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
@@ -44,6 +45,10 @@ RECORDED = {
     "scroll-down-still-page": True,
 }
 MEASURED: dict[str, bool] = {}
+# A task's last states (task.updated); once the job is done the harness waits
+# up to DRAIN_S seconds for one of them to arrive.
+ENDED = ("done", "stopped")
+DRAIN_S = 2.0
 
 
 class StubModel:
@@ -111,16 +116,28 @@ async def run_case(case: Case, monkeypatch, timeout: float = 20.0) -> tuple[Fake
             await s.ring.wait_first()
 
             async def loop() -> None:
-                """Act as the Mac until the task ends: answer every command, then show the screen."""
+                """Act as the Mac until the task ends: answer every command, then show the screen.
+
+                The job being done does not mean its last events have reached
+                us: on Windows (asyncio's proactor loop) a socket write
+                completes later, so the final task.updated can still be on its
+                way. Read on until this task's final state arrives, or for
+                DRAIN_S more seconds, so the outcome is what the brain sent."""
                 nonlocal state
                 while s.job is None:
                     await asyncio.sleep(0.01)
+                drain_until = None
                 while True:
                     try:
                         raw = await asyncio.wait_for(ws.recv(), 0.05)
                     except TimeoutError:
-                        if s.job.done():
+                        if not s.job.done():
+                            continue
+                        if state in ENDED:
                             return
+                        drain_until = drain_until or time.monotonic() + DRAIN_S
+                        if time.monotonic() >= drain_until:
+                            return  # the check reads the state as it is
                         continue
                     if isinstance(raw, bytes):
                         continue
@@ -166,6 +183,35 @@ def test_everyday_request_first_try(case, monkeypatch):
     assert (why is None) == RECORDED[case.id], (
         f"{case.id} is now {'correct' if why is None else 'wrong'} ({why}); update RECORDED and docs/bench-everyday.md"
     )
+
+
+@pytest.mark.parametrize("case", [c for c in ALL if c.id in ("switch-to-safari", STILL_PAGE.id)], ids=lambda c: c.id)
+def test_late_last_events_still_count(case, monkeypatch):
+    """Public CI python-windows, 18 Dec: switch-to-safari read "task ended
+    active" because the job was done before its final task.updated reached the
+    harness. Each brain message here arrives 60 ms late, in order; the outcome
+    must not change."""
+    from websockets.asyncio.server import ServerConnection
+    from websockets.exceptions import ConnectionClosed
+
+    send = ServerConnection.send
+
+    async def late_send(self, message, *a, **k):
+        prev = getattr(self, "_late_tail", None)
+
+        async def deliver():
+            if prev is not None:
+                await prev
+            await asyncio.sleep(0.06)
+            with contextlib.suppress(ConnectionClosed):  # sent after the harness hung up
+                await send(self, message, *a, **k)
+
+        self._late_tail = asyncio.ensure_future(deliver())
+
+    monkeypatch.setattr(ServerConnection, "send", late_send)
+    mac, outcome = asyncio.run(run_case(case, monkeypatch))
+    why = case.check(mac, outcome)
+    assert why is None, f"{case.id} with late delivery: {why} | {outcome}"
 
 
 def test_ten_requests_and_their_sources():

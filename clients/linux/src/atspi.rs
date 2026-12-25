@@ -8,15 +8,17 @@
 //!   (and whose /proc start time matches) is walked. Other applications'
 //!   trees are never read: for them only the pid of the connection is asked.
 //! - Password text is never read: no Text call is made on it, and nothing
-//!   under it is walked or listed.
+//!   under it is walked or listed. The field itself is listed by role and
+//!   frame only (`privacy::SECURE_ROLE`), and whether it has focus is read
+//!   from its state set, so typing into it can be refused without a yes.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
 use std::collections::HashMap;
 
-use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
+use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
-/// value is true for protected text, which is never listed.
+/// value is true for protected text, listed by role and frame only.
 pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
@@ -63,6 +65,7 @@ fn is_dialog_name(role_name: &str) -> bool {
 /// AtspiStateType bits used here.
 pub mod state {
     pub const ENABLED: u32 = 8;
+    pub const FOCUSED: u32 = 12;
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
     pub const VISIBLE: u32 = 30;
@@ -84,6 +87,8 @@ pub struct Accessible {
     pub text: Option<String>,
     /// STATE_ENABLED / STATE_SENSITIVE.
     pub enabled: bool,
+    /// STATE_FOCUSED.
+    pub focused: bool,
     /// Component.GetExtents mapped to frame pixels by the backend.
     pub rect: [i64; 4],
     /// A dialog, alert or file chooser by its numeric role (`is_dialog`);
@@ -106,6 +111,7 @@ pub fn to_ax(a: &Accessible, app: TargetBinding) -> AxNode {
         value: if secure { None } else { a.text.clone() },
         enabled: a.enabled,
         secure,
+        focused: a.focused,
         owner: Some(app),
         rect: a.rect,
         dialog: !secure && (a.dialog || is_dialog_name(&a.role_name)),
@@ -308,11 +314,21 @@ impl Walk<'_> {
             description: info.description.clone(),
             text,
             enabled,
+            focused: has_state(&info.states, state::FOCUSED),
             rect,
             dialog: !secure && is_dialog(info.role, &info.role_name),
             children: Vec::new(),
         };
         if secure {
+            // Listed by role and frame only (focus #N, press #N, a confirmed
+            // type #N); its children are never asked for.
+            self.listed.push(Listed {
+                role: SECURE_ROLE.to_string(),
+                title: None,
+                label: None,
+                rect,
+                obj: obj.clone(),
+            });
             return Some(a);
         }
         self.listed.push(Listed {
@@ -429,7 +445,7 @@ pub mod tests {
     }
 
     #[test]
-    fn protected_text_is_never_listed() {
+    fn protected_text_is_listed_by_role_and_frame_only() {
         let app = TargetBinding { pid: 3, start_time: 4 };
         let acc = |role: &str, name: &str, rect| Accessible {
             role_name: role.into(),
@@ -449,8 +465,18 @@ pub mod tests {
         let node = to_ax(&win, app);
         assert!(node.children[1].secure && node.children[1].value.is_none());
         let (table, _) = element_table(&[node], app, [300, 200]);
-        let names: Vec<_> = table.iter().map(|e| e.title.clone().unwrap()).collect();
-        assert_eq!(names, ["User", "Log in"]);
+        let names: Vec<_> = table
+            .iter()
+            .map(|e| (e.role.as_str(), e.title.clone(), e.value.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("field", Some("User".to_string()), None),
+                (SECURE_ROLE, None, None),
+                ("button", Some("Log in".to_string()), None)
+            ]
+        );
         assert_eq!(role("spin button"), ("slider", false));
         assert_eq!(role("unknown thing"), ("group", false));
     }
@@ -757,26 +783,45 @@ pub mod tests {
         let (table, _) = freefall_client_core::privacy::element_table(&roots, target, [800, 600]);
         let rows: Vec<_> = table
             .iter()
-            .map(|e| {
-                (
-                    e.role.as_str(),
-                    e.title.clone().unwrap(),
-                    e.value.clone(),
-                    [e.x, e.y, e.w, e.h],
-                )
-            })
+            .map(|e| (e.role.as_str(), e.title.clone(), e.value.clone(), [e.x, e.y, e.w, e.h]))
             .collect();
         assert_eq!(
             rows,
             vec![
-                ("field", "Name".to_string(), Some("Ada".to_string()), [20, 20, 400, 48]),
-                ("button", "Go".to_string(), None, [20, 140, 160, 60]),
-                ("button", "Plug".to_string(), None, [20, 220, 160, 60]),
+                (
+                    "field",
+                    Some("Name".to_string()),
+                    Some("Ada".to_string()),
+                    [20, 20, 400, 48]
+                ),
+                // The password field: role and frame, no name, no value.
+                ("password", None, None, [20, 80, 400, 48]),
+                ("button", Some("Go".to_string()), None, [20, 140, 160, 60]),
+                ("button", Some("Plug".to_string()), None, [20, 220, 160, 60]),
             ]
         );
         let go = find(&listed, "button", Some(&"Go".to_string()), None, [20, 140, 160, 60]).unwrap();
         assert_eq!(go.obj, obj(":1.5", "/go"));
         assert!(find(&listed, "field", Some(&"Password".to_string()), None, [20, 80, 400, 48]).is_none());
+        let pw = find(&listed, "password", None, None, [20, 80, 400, 48]).unwrap();
+        assert_eq!(pw.obj, obj(":1.5", "/pw"));
+        let wire = serde_json::to_string(&table).unwrap();
+        assert!(!wire.contains("hunter2") && !wire.contains("Password") && !wire.contains("inner"));
+        // Not focused yet: typing lands nowhere secure; a click on it does.
+        use freefall_client_core::privacy::types_into_secure;
+        assert!(!types_into_secure(&roots, target, None));
+        assert!(types_into_secure(&roots, target, Some((30, 100))));
+        assert!(
+            !types_into_secure(&roots, target, Some((30, 30))),
+            "a click in the Name field"
+        );
+
+        // STATE_FOCUSED on the password field: typing lands there.
+        let mut bus = FakeBus::fixture();
+        bus.nodes.get_mut(&obj(":1.5", "/pw")).unwrap().0.states[0] |= 1 << state::FOCUSED;
+        let (roots, _) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+        assert!(types_into_secure(&roots, target, None));
+        assert!(bus.text_reads.iter().all(|o| o.path != "/pw"), "still never read");
 
         // A reused pid (other start time) reads nothing at all.
         let mut bus = FakeBus::fixture();

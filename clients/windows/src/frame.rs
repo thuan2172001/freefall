@@ -62,6 +62,13 @@ impl Bgra {
     }
 }
 
+/// A capture's buffers keep the size they were made with. A frame whose
+/// content (`[width, height]`) is larger than they are holds only the part
+/// that fits: the window grew since.
+pub fn cut_off(content: [i32; 2], buffers: [i32; 2]) -> bool {
+    content[0] > buffers[0] || content[1] > buffers[1]
+}
+
 fn clamp_rect(r: [f64; 4], w: u32, h: u32) -> Option<[u32; 4]> {
     let x0 = r[0].floor().max(0.0) as i64;
     let y0 = r[1].floor().max(0.0) as i64;
@@ -261,7 +268,9 @@ mod tests {
         assert!(!has_pixels(0, 720));
         assert!(!has_pixels(1280, 0));
         assert!(!has_pixels(-1, -1));
+        assert!(!has_pixels(0, 0));
         assert!(has_pixels(1280, 720));
+        assert!(has_pixels(1, 1));
     }
 
     #[test]
@@ -401,6 +410,15 @@ mod tests {
         assert_eq!(b.data, (1..=16).collect::<Vec<u8>>());
         assert!(Bgra::from_rows(2, 2, 4, &rows).is_err());
         assert!(Bgra::from_rows(2, 3, 16, &rows).is_err());
+    }
+
+    #[test]
+    fn a_frame_is_cut_off_only_when_its_content_outgrew_the_buffers() {
+        assert!(!cut_off([522, 379], [522, 379]));
+        assert!(!cut_off([400, 300], [522, 379]), "a smaller window fits");
+        assert!(cut_off([900, 379], [522, 379]), "wider");
+        assert!(cut_off([522, 640], [522, 379]), "taller");
+        assert!(cut_off([900, 300], [522, 379]), "wider and shorter is still cut off");
     }
 
     #[test]

@@ -13,11 +13,39 @@ use freefall_pycompat::text::{is_printable, is_space, lower, nfkc_has_url_delimi
 
 pub const REFUSED: &str = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft";
 pub const INVALID: &str = "open_invalid_url: check the address and encode spaces as %20";
+pub const PATH_REFUSED: &str =
+    "open_path_refused: open a folder on this computer, not a program, a network share or a device";
+
+/// Programs, scripts, installers and shortcuts in a ~ path (`_PROGRAM`):
+/// open never runs a file.
+const PROGRAMS: &str = "exe bat cmd ps1 lnk msi msp com scr pif vbs vbe js jse wsf wsh hta cpl msc reg url appref-ms";
+
+/// `_PROGRAM.search`: a program suffix, then only dots and spaces (Windows
+/// drops those: `setup.exe.` is setup.exe). ASCII case only, as Python's
+/// `re.I | re.ASCII`.
+fn is_program(name: &str) -> bool {
+    let low = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    PROGRAMS
+        .split(' ')
+        .any(|ext| low.strip_suffix(ext).is_some_and(|stem| stem.ends_with('.')))
+}
 
 /// Why `open` refuses `name`, or None. A plain app or folder name (no
 /// `scheme:`) is the client's to resolve, as before.
 pub fn link_error(name: &str) -> Option<&'static str> {
     let name = strip(name);
+    // `\\server\share`, `//server/share` and the device forms `\\?\`, `\\.\`.
+    let b = name.as_bytes();
+    if b.len() >= 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') {
+        return Some(PATH_REFUSED);
+    }
+    // A ~ path goes to the client, which opens it only when it is an
+    // existing folder; here it is never a program. A Windows drive path
+    // (`C:\x`, `C:/x`) stays an unknown scheme below until a client can
+    // check that it is a folder.
+    if name == "~" || name.starts_with("~/") || name.starts_with("~\\") {
+        return is_program(name).then_some(PATH_REFUSED);
+    }
     let colon = scheme_end(name)?;
     let scheme = name[..colon].to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
@@ -337,6 +365,48 @@ mod tests {
         ] {
             assert_eq!(link_error(bad), Some(why), "{bad}");
         }
+    }
+
+    #[test]
+    fn drive_paths_stay_unknown_schemes_and_programs_shares_devices_are_refused() {
+        for ok in ["~", "~/Downloads", r"~\Documents\notes.txt", "Notepad.exe"] {
+            assert_eq!(link_error(ok), None, "{ok}");
+        }
+        for drive in [
+            r"C:\Projects\me",
+            "D:/data",
+            r"c:\temp",
+            r"C:\Program Files\Freefall",
+            r"C:\sites\exe",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\x\SETUP.EXE",
+            r"C:\x\setup.exe. . ",
+            r"D:/x/run.bat",
+            r"C:\x\a.jar",
+            r"C:\x\help.chm",
+            r"C:\x\app.msix",
+            r"C:\x\letter.docm",
+            r"C:\x\page.html",
+            r"C:\x\script.py",
+            r"C:\x:stream",
+            r"C:\x\setup.exe::$DATA",
+            "C:",
+        ] {
+            assert_eq!(link_error(drive), Some(REFUSED), "{drive}");
+        }
+        for bad in [
+            "~/Downloads/setup.exe",
+            r"~\Downloads\setup.msi",
+            r"~\x\setup.exe. . ",
+            r"\\server\share",
+            "//server/share",
+            r"\\?\C:\Windows",
+            r"\\.\PhysicalDrive0",
+            r"/\server\share",
+        ] {
+            assert_eq!(link_error(bad), Some(PATH_REFUSED), "{bad}");
+        }
+        assert_eq!(link_error("~/x/a.m\u{17f}i"), None, "ASCII case only, as Python");
     }
 
     #[test]

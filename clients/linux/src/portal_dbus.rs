@@ -22,8 +22,9 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
+use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
+use crate::restore;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
@@ -134,33 +135,86 @@ impl Portal {
     }
 
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
-    pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
-        const SC: &str = "org.freedesktop.portal.ScreenCast";
-        const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+    /// session). `private` is the `--private` name in Private mode (a window
+    /// source), None for full screen. Shows the compositor's picker unless a
+    /// saved restore token for this kind of session still works (public
+    /// #2608, `restore`).
+    pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        let key = restore::Key::new(remote, private);
+        let store = restore::store_for(&key);
+        let (session, restored) = restore::start_with(store.as_ref(), &key, |token| {
+            self.start_once(private.is_some(), remote, token)
+        })?;
+        // A remembered window skips the picker: say which, and how to pick again.
+        if let (true, Some(s)) = (restored, &store)
+            && let Some(line) = restore::restored_line(&key, s)
+        {
+            println!("{line}");
+        }
+        Ok(session)
+    }
+
+    /// One try at the whole portal sequence, sending `restore_token` when
+    /// given: the session and the new token `Start` returned.
+    fn start_once(
+        &mut self,
+        private: bool,
+        remote: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(PortalSession, Option<String>), String> {
         let session = self.create_session(if remote { RD } else { SC })?;
-        let handle = ObjectPath::from(&session);
+        let started = self.select_and_start(&session, private, remote, restore_token);
+        if started.is_err() {
+            // A session left open would keep its grant (and an indicator).
+            close_session(&self.conn, &session);
+        }
+        let (stream, fd, new_token) = started?;
+        Ok((
+            PortalSession {
+                conn: self.conn.clone(),
+                handle: session,
+                stream,
+                fd: Some(fd),
+            },
+            new_token,
+        ))
+    }
+
+    fn select_and_start(
+        &mut self,
+        session: &OwnedObjectPath,
+        private: bool,
+        remote: bool,
+        restore_token: Option<&str>,
+    ) -> Result<(Stream, OwnedFd, Option<String>), String> {
+        let handle = ObjectPath::from(session);
         if remote {
             let token = self.token();
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
-        let token = self.token();
-        let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("types", Value::from(portal::source_type(private)));
-        o.insert("multiple", Value::from(false));
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-        if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
-            // Some backends do not offer an embedded cursor: ask without it.
-            let token = self.token();
+        let sources = |token: &str, cursor: bool| {
             let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
+            o.insert("handle_token", Value::from(token.to_string()));
             o.insert("types", Value::from(portal::source_type(private)));
             o.insert("multiple", Value::from(false));
-            self.request(SC, "SelectSources", &token, &(&handle, o))?;
+            if cursor {
+                o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+            }
+            add_restore(&mut o, remote, restore::Step::SelectSources, restore_token);
+            o
+        };
+        let token = self.token();
+        if self
+            .request(SC, "SelectSources", &token, &(&handle, sources(&token, true)))
+            .is_err()
+        {
+            // Some backends do not offer an embedded cursor: ask without it.
+            let token = self.token();
+            self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
         }
         let token = self.token();
         let mut o = Options::new();
@@ -168,9 +222,13 @@ impl Portal {
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
+        if private {
+            portal::validate_private_source(&stream)?;
         }
+        let new_token = results.get("restore_token").and_then(|v| match &**v {
+            Value::Str(s) => Some(s.to_string()),
+            _ => None,
+        });
         let fd: OwnedFd = self
             .conn
             .call_method(
@@ -184,13 +242,33 @@ impl Portal {
             .body()
             .deserialize()
             .map_err(e)?;
-        Ok(PortalSession {
-            conn: self.conn,
-            handle: session,
-            stream,
-            fd: Some(fd),
-        })
+        Ok((stream, fd, new_token))
     }
+}
+
+const SC: &str = "org.freedesktop.portal.ScreenCast";
+const RD: &str = "org.freedesktop.portal.RemoteDesktop";
+
+/// `persist_mode` and the saved `restore_token`, on the call `restore`
+/// says this kind of session is remembered on.
+fn add_restore(o: &mut Options<'_>, remote: bool, step: restore::Step, token: Option<&str>) {
+    for (k, v) in restore::options(remote, step, token) {
+        let v = match v {
+            restore::Opt::U32(n) => Value::from(n),
+            restore::Opt::Str(s) => Value::from(s),
+        };
+        o.insert(k, v);
+    }
+}
+
+fn close_session(conn: &Connection, handle: &OwnedObjectPath) {
+    let _ = conn.call_method(
+        Some(DESTINATION),
+        handle,
+        Some("org.freedesktop.portal.Session"),
+        "Close",
+        &(),
+    );
 }
 
 fn parse_streams(v: &Value) -> Vec<Stream> {
@@ -284,30 +362,20 @@ impl PortalSession {
 
 impl Drop for PortalSession {
     fn drop(&mut self) {
-        let _ = self.conn.call_method(
-            Some(DESTINATION),
-            &self.handle,
-            Some("org.freedesktop.portal.Session"),
-            "Close",
-            &(),
-        );
+        close_session(&self.conn, &self.handle);
     }
 }
 
 // ------------------------------------------------------------------ frames
 
-/// The newest frame PipeWire delivered.
-#[derive(Debug, Clone)]
-pub struct RawFrame {
-    pub width: u32,
-    pub height: u32,
-    pub stride: usize,
-    pub format: PixelFormat,
-    pub data: Vec<u8>,
-}
+pub use crate::frames::RawFrame;
 
+/// Frames of the portal stream. There is no way to read the newest frame
+/// without waiting: in Private mode the source holds only drawn frames, and
+/// [`FrameSource::wait_frame`] is the one way pixels come out.
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
+    fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
+    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
 }
 
 /// Capture over a portal stream.
@@ -316,23 +384,42 @@ pub struct PortalCapture {
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
+    /// Last known valid frame dimensions, so `display_bounds` remains defined
+    /// during a resize or after stream termination and `grab` surfaces the real
+    /// stream error instead of `"unknown display"`.
+    last_size: [u32; 2],
+    /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
+    /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
+    pending: Option<Result<RawFrame, String>>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
-        PortalCapture {
+    /// Wait for the stream's first valid frame so display dimensions and scale
+    /// are known before the session starts.
+    pub fn new(
+        session: Rc<PortalSession>,
+        frames: Box<dyn FrameSource>,
+        target: Option<TargetBinding>,
+    ) -> Result<Self, String> {
+        let first = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
+        Ok(PortalCapture {
             session,
             frames,
             target,
+            last_size: [first.width, first.height],
+            pending: None,
+        })
+    }
+
+    fn frame_size(&self) -> [u32; 2] {
+        if let Some(Ok(ref f)) = self.pending {
+            return [f.width, f.height];
         }
+        self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
     }
 
-    fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
-    }
-
-    fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
+    fn bounds_for(&self, size: [u32; 2]) -> Option<[f64; 4]> {
+        let b = self.session.stream.bounds(Some(size))?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -340,12 +427,27 @@ impl PortalCapture {
             b
         })
     }
+
+    fn bounds(&self) -> Option<[f64; 4]> {
+        self.bounds_for(self.frame_size())
+    }
 }
 
 impl Capture for PortalCapture {
+    fn refresh(&mut self) {
+        let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
+        if let Ok(ref frame) = next {
+            self.last_size = [frame.width, frame.height];
+        }
+        self.pending = Some(next);
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
-        let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        let size = self.frame_size();
+        let Some(b) = self.bounds_for(size) else {
+            return Vec::new();
+        };
+        let scale = size[0] as f64 / b[2];
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -361,14 +463,23 @@ impl Capture for PortalCapture {
 
     fn windows(&self) -> Vec<WindowInfo> {
         match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, self.frame_size()),
+            Some(t) => portal::private_window(&self.session.stream, t, Some(self.frame_size())),
             None => Vec::new(),
         }
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
+        let f = match self.pending.take() {
+            Some(res) => res?,
+            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
+        };
+        // Private mode, second check after the frame source's own: never send
+        // the picked window while it is undrawn (all black).
+        if self.target.is_some() && !pixels::is_drawn(&f.data, f.width, f.height, f.stride) {
+            return Err(crate::frames::Skip::Undrawn.explain().into());
+        }
+        self.last_size = [f.width, f.height];
+        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
             width: f.width,
@@ -471,8 +582,9 @@ impl Input for RemoteInput {
 // ------------------------------------------------------------------ stop shortcut
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+/// activations from a thread: the keys the compositor bound. Fails when the
+/// portal backend lacks it or binds no keys.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
@@ -509,7 +621,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+    let keys = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
         .destination(DESTINATION)
         .map_err(e)?
@@ -543,7 +655,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
             }
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    Ok(())
+    Ok(keys)
 }
 
 #[cfg(test)]

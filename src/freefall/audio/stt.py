@@ -31,6 +31,7 @@ from typing import Protocol
 import httpx
 
 from ..config import Config, split_spec
+from ..platforms import THIS_COMPUTER
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
@@ -207,13 +208,22 @@ class GeminiTranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        parts = [
-            part.get("text", "")
-            for cand in resp.json().get("candidates", [])
-            for part in cand.get("content", {}).get("parts", [])
-            if part.get("text") and not part.get("thought")
-        ]
-        return "".join(parts).strip()
+        # Candidates are alternative transcripts. Only parts within one answer belong together.
+        cut = False
+        for candidate in resp.json().get("candidates") or []:
+            cut = cut or candidate.get("finishReason") == "MAX_TOKENS"
+            parts = (candidate.get("content") or {}).get("parts") or []
+            text = "".join(part["text"] for part in parts if part.get("text") and not part.get("thought")).strip()
+            if text:
+                # A transcript cut off at the output limit could be the start
+                # of a different command ("delete the draft" ... "s folder").
+                if candidate.get("finishReason") == "MAX_TOKENS":
+                    raise RuntimeError("Gemini cut off the transcription at the output limit")
+                return text
+        if cut:
+            # The limit was spent before any text (thinking): not silence.
+            raise RuntimeError("Gemini cut off the transcription at the output limit")
+        return ""
 
 
 class LocalURLError(ValueError):
@@ -237,7 +247,9 @@ def loopback_url(url: str) -> str:
     except ValueError:
         ok = False
     if not ok:
-        raise LocalURLError(f"local speech-to-text must listen on 127.0.0.1 (this Mac only), got host {u.host!r}")
+        raise LocalURLError(
+            f"local speech-to-text must listen on 127.0.0.1 ({THIS_COMPUTER} only), got host {u.host!r}"
+        )
     if u.userinfo:
         raise LocalURLError("local speech-to-text URL must not carry a user name or password")
     return str(u).rstrip("/")

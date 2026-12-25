@@ -90,19 +90,29 @@ public final class Executor {
             return []
         }
         let own = OwnWindows.snapshot()
-        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
+        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks,
+                               pointer: self.pointerLocation())
     }
 
     /// The windows a HID click can land on, front to back, from
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
     /// floating panels, banners, the Dock, menus and popovers count like any
     /// window, so another app's on top of the target blocks the point. Rows
-    /// with alpha 0 are dropped. Freefall's own windows are dropped only when
+    /// with alpha 0 are dropped, and so is the mouse pointer: macOS 27 lists
+    /// it as a pointer-sized Window Server window, which would block every
+    /// click where the pointer already is. A row counts as the pointer only
+    /// when it is at the cursor level, owned by the real WindowServer process
+    /// (`windowServer`, by pid: any app may name its process "Window
+    /// Server"), at most `pointerMaxSide` on each side, and contains
+    /// `pointer` (Quartz global points); with no pointer or no WindowServer
+    /// pid, no row is dropped as the pointer. Freefall's own windows are dropped only when
     /// they ignore mouse events (`ownClickThrough`, by window number), and
     /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
     /// global points) go on top as blocking.
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
-                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
+                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect],
+                           pointer: (x: Double, y: Double)? = nil,
+                           windowServer: pid_t? = WindowServerProcess.pid) -> [StackedWindow] {
         var out = ownTakingClicks.map {
             StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Freefall")
         }
@@ -110,12 +120,21 @@ public final class Executor {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
             if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
             let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if let pointer, let windowServer, owner == windowServer,
+               (w[kCGWindowLayer as String] as? NSNumber)?.int32Value == CGWindowLevelForKey(.cursorWindow),
+               let x = b["X"], let y = b["Y"], let bw = b["Width"], let bh = b["Height"],
+               bw <= pointerMaxSide, bh <= pointerMaxSide,
+               CGRect(x: x, y: y, width: bw, height: bh).insetBy(dx: -0.5, dy: -0.5)
+                   .contains(CGPoint(x: pointer.x, y: pointer.y)) { continue }
             if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
             out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
                                      isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
         }
         return out
     }
+    /// The largest side a pointer row may have, so a larger window at the
+    /// cursor level still blocks.
+    static let pointerMaxSide: CGFloat = 256
     /// The `off_target_window` error line for the brain, plus a note for the
     /// user only. Another app's name never goes to the brain or a model: the
     /// error says just "blocked by another app's window", and the owner's name
@@ -138,6 +157,16 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// Asks macOS to bring a process to the front. The accessibility request
+    /// is the fallback: macOS may decline `activate` from an app that is not
+    /// active itself.
+    var bringForward: (pid_t) -> Void = { pid in
+        if NSRunningApplication(processIdentifier: pid)?.activate() != true {
+            _ = AXNode.application(pid: pid).set(kAXFrontmostAttribute, kCFBooleanTrue)
+        }
+    }
+    /// The process's window under a global point.
+    var windowUnder: (pid_t, CGPoint) -> CGWindowID? = { CGEventPoster.windowID(pid: $0, at: $1) }
     /// Private mode: the process instance capture is bound to (the app the
     /// user shares). The session sets it; nil falls back to the target app
     /// by name, taken once per command.
@@ -198,9 +227,12 @@ public final class Executor {
     private(set) var keyPID: pid_t?
     static func isKey(_ e: OSEvent) -> Bool { e.kind == .keyDown || e.kind == .keyUp || e.kind == .unicode }
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
+    static let pressOffTarget = "target_not_front: the shared app did not come to the front; nothing was clicked"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
     public var frontmostWait: Double = 0.5
+    /// How long a click waits for Freefall's own status pill to let it through.
+    var pillWait: Double = 0.15
     /// How long `axType` polls `AXValue` after an AX write returns success, so
     /// asynchronous AX trees (Chromium/Electron `contenteditable`) settle before
     /// falling back to key events (which would otherwise insert a duplicate copy).
@@ -252,7 +284,9 @@ public final class Executor {
     /// the confirmation pill.
     var injected = InjectedInput.shared
 
-    public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+    /// `confirmed`: the user said yes to this line (`WireCommand.confirmed`).
+    /// Without it, typing into a password field is refused (`secure_field`).
+    public func execute(_ cmd: Command, mapping: Mapping?, confirmed: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -275,6 +309,9 @@ public final class Executor {
         }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
+        }
+        if !confirmed, mode == .background || mode == .drive, Self.goesToFocusedField(cmd), typesIntoSecureField() {
+            return Self.secureFieldRefusal
         }
         if case .open(let name) = cmd { return open(name) }
         // The picture travels with the wire command; the session calls copyPicture.
@@ -307,14 +344,25 @@ public final class Executor {
             if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
-                guard let stack = windowStack() else {
+                OwnWindows.yieldPill()
+                guard var stack = windowStack() else {
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
+                }
+                // Freefall's own pill is over the point: it yields within a frame or two.
+                let deadline = Date().addingTimeInterval(pillWait)
+                while CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation())?.blocker?.owner == "Freefall",
+                      Date() < deadline {
+                    usleep(10_000)
+                    stack = windowStack() ?? []
                 }
                 if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
                     let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
                     var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
                     out.localNote = msg.localNote
                     return out
+                }
+                if let press = planned.first(where: { $0.kind == .mouseDown }), let refused = frontBeforePress(press) {
+                    return ExecOutcome(ok: false, error: refused, via: "none", planned: planned, cursor: cursor)
                 }
             }
             // Private mode: HID keys go to whatever app is in front, and focus
@@ -334,9 +382,9 @@ public final class Executor {
                         releaseAll()  // keys an earlier `hold` line left down
                         return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                     }
-                    // A click just before may still be bringing it forward: wait
-                    // for the first key only, never once anything was typed.
-                    guard waitFrontmost(target.pid), targetAlive(target) else {
+                    // Brought forward for the first key only, never once
+                    // anything was typed.
+                    guard comesToFront(target) else {
                         releaseAll()
                         return ExecOutcome(ok: false, error: Self.keysOffTarget, via: "none", planned: planned, cursor: cursor)
                     }
@@ -898,7 +946,7 @@ public final class Executor {
     /// refuse with `ax_focus_failed` instead, so the brain checks the line
     /// the normal way before it is sent again.
     public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
-                               axOnly: Bool = false) -> ExecOutcome {
+                               axOnly: Bool = false, confirmed: Bool = false) -> ExecOutcome {
         injected.begin()
         defer { injected.end() }
         let selection = selectedAll
@@ -960,6 +1008,7 @@ public final class Executor {
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
+            if !confirmed, Self.mayBeSecure(node) { return Self.secureFieldRefusal }
             if let selection {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
@@ -973,6 +1022,85 @@ public final class Executor {
         default:
             return fail("bad_command: not an element command")
         }
+    }
+
+    /// Typing, or Return or Space, into a password field without the user's
+    /// yes on that line. Nothing is posted; the brain asks and sends the line
+    /// again with `confirmed`.
+    public static let secureFieldRefusal = ExecOutcome(ok: false, error: "secure_field", via: "none",
+                                                       observed: ["detail": "the focused field is a password field or could not be read; nothing was posted"])
+
+    /// Lines that put keys into the focused field: typing, Return with any
+    /// modifiers (Cmd+Return can submit a form too), and Space with Shift at
+    /// most, pressed or held (Space presses what has focus; Cmd+Space and
+    /// Control+Space are system shortcuts, checked by the brain's gate).
+    static func goesToFocusedField(_ cmd: Command) -> Bool {
+        func name(_ key: String) -> String { Keys.normalize(key) ?? key }
+        switch cmd {
+        case .type: return true
+        case .press(let keys):
+            let names = keys.map(name)
+            return names.contains("return") || (names.contains("space") && names.allSatisfy { $0 == "space" || $0 == "shift" })
+        case .hold(let key): return ["return", "space"].contains(name(key))
+        default: return false
+        }
+    }
+
+    /// Whether those keys may land in a password field: the focused element
+    /// of the app keys go to (the target app in Background, the frontmost
+    /// app in Drive) is one or cannot be read, or the last background click
+    /// focused one. Only the role is read, never a value.
+    /// Replaceable in tests.
+    public lazy var typesIntoSecureField: () -> Bool = { [unowned self] in self.focusIsSecure() }
+
+    func focusIsSecure() -> Bool {
+        let pid: pid_t? = mode == .drive ? (targetApp.flatMap { Apps.find($0)?.processIdentifier } ?? frontmostPID())
+                                         : targetPID(at: nil)
+        let lastSecure = pid.map { p in lastFocused.map { $0.pid == p && $0.isSecure } ?? false } ?? false
+        return Self.secureOrUnread(pid: pid, lastSecure: lastSecure, read: { p in
+            SecureFieldMask.enableManualAccessibility(pid: p)  // Electron apps list their fields only then
+            return SecureFieldMask.focusedField(.app(p), Self.focusAX)
+        }, pageClean: { SecureFieldMask.checkRememberedPage($0) == .clean })
+    }
+
+    /// The capture's AX reads with the executor's longer timeout (0.2 s):
+    /// a read that times out refuses, so a slow app should get the time.
+    static let focusAX: SecureFieldMask.AXOps<AXUIElement> = {
+        var ax = SecureFieldMask.liveAX
+        ax.setTimeout = { AXUIElementSetMessagingTimeout($0, 0.2) }
+        return ax
+    }()
+
+    /// Fails closed (found in review): only a read that
+    /// finds the focus on a field that is not a password field, or nothing
+    /// focused, lets keys go without a yes. No app to read, an AX error or
+    /// timeout, a page that does not say where its focus is, or a password
+    /// field without bounds all count as a password field.
+    ///
+    /// A web page that does not say where its focus is counts as clean only
+    /// when a check of that whole page finds no password field in it (the
+    /// frame mask's own check, `SecureFieldMask.checkPage`). A review
+    /// of this rule found Space and Return on a page body asking twice per
+    /// message. A page whose content is hidden still refuses.
+    static func secureOrUnread(pid: pid_t?, lastSecure: Bool,
+                               read: (pid_t) -> SecureFieldMask.FocusedField,
+                               pageClean: (Int) -> Bool = { _ in false }) -> Bool {
+        guard let pid else { return true }
+        if lastSecure { return true }
+        switch read(pid) {
+        case .none: return false
+        case .webArea(let page): return !pageClean(page)
+        default: return true
+        }
+    }
+
+    /// The same for an element of the table (`type #N`): a password field,
+    /// or one whose role cannot be read.
+    static func mayBeSecure(_ node: AXNode) -> Bool {
+        let ax = focusAX
+        ax.setTimeout(node.element)
+        return SecureFieldMask.classify(focus: .value(node.element), role: ax.role, subrole: ax.subrole,
+                                        frame: ax.frame) != .none
     }
 
     /// `type #N`: focus the field (or click it), insert the text through AX,
@@ -1015,6 +1143,32 @@ public final class Executor {
         return execute(.type(text: text), mapping: mapping)  // keys to the focused field
     }
 
+    /// Private Drive: the first press on a window of an app that is not in
+    /// front only brings the app forward; many apps (Chrome) drop the click
+    /// itself, and it would still be reported as done. So the shared app comes
+    /// to the front first. Returns the error when nothing may be pressed: it
+    /// did not come, or another of its windows now lies under the point
+    /// (`stale_target`: the brain looks again and retries).
+    func frontBeforePress(_ press: OSEvent) -> String? {
+        guard let target = keyTarget(), frontmostPID() != target.pid else { return nil }
+        let pointer = pointerLocation()
+        let at = CGPoint(x: press.x ?? pointer.x, y: press.y ?? pointer.y)
+        let window = windowUnder(target.pid, at)
+        guard comesToFront(target) else { return Self.pressOffTarget }
+        guard windowUnder(target.pid, at) == window, let stack = windowStack(),
+              CaptureSource.offTarget([press], stack: stack, pointer: pointer) == nil else { return "stale_target" }
+        return nil
+    }
+
+    /// True once the bound process is the frontmost app, asking macOS to
+    /// bring it there if it is not.
+    func comesToFront(_ target: ProcessIdentity) -> Bool {
+        guard targetAlive(target) else { return false }
+        if frontmostPID() == target.pid { return true }
+        bringForward(target.pid)
+        return waitFrontmost(target.pid) && targetAlive(target)
+    }
+
     func waitFrontmost(_ pid: pid_t) -> Bool {
         let deadline = Date().addingTimeInterval(frontmostWait)
         while true {
@@ -1047,5 +1201,33 @@ public final class Executor {
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }
         }
         return names
+    }
+}
+
+/// The real WindowServer process, found once by its executable path
+/// (proc_pidpath), never by the name a process gives itself.
+enum WindowServerProcess {
+    static let executable = "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer"
+    /// nil when it cannot be found: then no window is taken for the pointer.
+    static let pid: pid_t? = find()
+
+    static func find() -> pid_t? {
+        guard let want = realPath(executable) else { return nil }
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        let got = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard got > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))  // PROC_PIDPATHINFO_MAXSIZE
+        for p in pids.prefix(Int(got)) where p > 0 {
+            if proc_pidpath(p, &buf, UInt32(buf.count)) > 0, realPath(String(cString: buf)) == want { return p }
+        }
+        return nil
+    }
+
+    private static func realPath(_ path: String) -> String? {
+        guard let r = realpath(path, nil) else { return nil }
+        defer { free(r) }
+        return String(cString: r)
     }
 }

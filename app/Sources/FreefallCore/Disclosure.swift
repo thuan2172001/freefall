@@ -322,14 +322,29 @@ public enum Disclosure {
     /// The line under it, next to the Private mode link.
     public static let privateModeHint = "Private mode sends only the windows of one app you pick."
 
+    /// Only the voice leaves this Mac: the brain reported that frames and app
+    /// text do not (`session.created.screen_local`), and the one name listed is
+    /// the speech-to-text company. False whenever anything else could go out or
+    /// is not known: Live, replies read by the cloud voice, an older brain, or
+    /// another company in the settings (public #2045).
+    public static func onlyVoiceLeaves(recipients: [String], stt: String?, screenLocal: Bool?, live: Bool, cloudReplies: Bool,
+                                       baseURL: (String) -> String? = { _ in nil }) -> Bool {
+        guard screenLocal == true, !live, !cloudReplies, let speech = recipient(spec: stt, baseURL: baseURL) else { return false }
+        return recipients == [speech]
+    }
+
     /// The menu-bar line. While Freefall works on something (a task, push to
     /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
     /// frames stay with the brain on this Mac until you ask: "Shared with
-    /// OpenAI when you ask".
-    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true) -> String {
+    /// OpenAI when you ask". `voiceOnly` (`onlyVoiceLeaves`): "Voice → OpenAI".
+    public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
+                                    voiceOnly: Bool = false) -> String {
         let app = targetApp.flatMap { $0.isEmpty ? nil : $0 }
         if capture == .app && app == nil { return "Private: no app picked" }
         if recipients.isEmpty { return "Stays on this Mac" }
+        if voiceOnly {
+            return active ? "Voice → \(recipients.joined(separator: ", "))" : "Voice shared with \(list(recipients)) when you talk"
+        }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
         return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
     }
@@ -337,11 +352,15 @@ public enum Disclosure {
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
     /// to whom; while idle, that it is shared only when you ask.
     public static func indicator(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
-                                 voiceLocal: Bool = false) -> String {
+                                 voiceLocal: Bool = false, voiceOnly: Bool = false) -> String {
         let stays = voiceLocal ? voiceStays : ""
         switch capture {
         case .screen:
             if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
+            if voiceOnly {
+                return active ? "Sending your voice to \(list(recipients)); your screen and app text stay on this Mac"
+                    : "Your voice is shared with \(list(recipients)) when you talk; your screen and app text stay on this Mac"
+            }
             if voiceLocal {
                 return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
                     : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
@@ -351,6 +370,10 @@ public enum Disclosure {
         case .app:
             guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
             if recipients.isEmpty { return "Private: only \(app), and it stays on this Mac" }
+            if voiceOnly {
+                return active ? "Private: only \(app), and it stays on this Mac; sending your voice to \(list(recipients))"
+                    : "Private: only \(app), and it stays on this Mac; your voice is shared with \(list(recipients)) when you talk"
+            }
             return active ? "Private: sending only \(app) to \(list(recipients))\(stays)"
                 : "Private: \(app) only, shared with \(list(recipients)) when you ask\(stays)"
         }

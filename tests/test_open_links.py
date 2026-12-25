@@ -6,6 +6,7 @@ import pytest
 
 from freefall import instant
 from freefall.commands import Command, Rejected, parse_line, quote
+from freefall.open_links import REFUSED, link_error
 from freefall.safety.gate import SafetyGate
 from test_brain import make
 from test_instant import ack, client, send, until
@@ -139,3 +140,68 @@ def test_wire_opens_without_planner_and_refuses_unknown_scheme():
             await asyncio.wait_for(session.job, 2)
 
     asyncio.run(asyncio.wait_for(run(), 6))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"C:\Projects\me",
+        "D:/data",
+        r"c:\temp",
+        r"C:\Program Files\Freefall",
+        r"C:\sites\exe",
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\x\SETUP.EXE",
+        r"C:\x\setup.exe. . ",
+        "D:/x/run.bat",
+        r"C:\x\a.jar",
+        r"C:\x\help.chm",
+        r"C:\x\app.msix",
+        r"C:\x\letter.docm",
+        r"C:\x\page.html",
+        r"C:\x\script.py",
+        "D:/x/a.JAR",
+        r"C:\x:stream",
+        r"C:\x\setup.exe::$DATA",
+        "C:",
+    ],
+)
+def test_windows_drive_path_stays_an_unknown_scheme(path):
+    """No client yet checks that a drive path is a folder before it opens it,
+    so a drive path is refused as dev main refuses it: an unknown scheme,
+    whatever the file suffix."""
+    assert link_error(path) == REFUSED
+    command = parse_line("open " + quote(path))
+    assert isinstance(command, Rejected) and command.reason.startswith("open_scheme_refused"), command
+    with pytest.raises(instant.InstantError, match="open_scheme_refused"):
+        instant.plan(instant.Intent("open", text=path), 640, 400)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "~/Downloads/setup.exe",
+        r"~\Downloads\setup.msi",
+        r"~\x\SETUP.EXE. . ",
+        r"\\server\share",
+        "//server/share",
+        r"\\?\C:\Windows",
+        r"\\.\PhysicalDrive0",
+        r"/\server\share",
+    ],
+)
+def test_open_never_runs_a_program_or_reaches_a_share_or_device(path):
+    """A ~ path is a folder the client opens only when it exists. Programs,
+    scripts, installers and shortcuts are refused by name, and so are network
+    shares (looking at one sends the user's Windows credentials to that
+    server) and device paths."""
+    command = parse_line("open " + quote(path))
+    assert isinstance(command, Rejected) and command.reason.startswith("open_path_refused"), command
+    with pytest.raises(instant.InstantError, match="open_path_refused"):
+        instant.plan(instant.Intent("open", text=path), 640, 400)
+
+
+@pytest.mark.parametrize("folder", [r"~\Documents\notes.txt", "~/Downloads", "~"])
+def test_home_folders_and_plain_files_still_reach_the_client(folder):
+    command = parse_line("open " + quote(folder))
+    assert isinstance(command, Command) and command.args["text"] == folder

@@ -8,7 +8,6 @@
 //!   as the screencast so absolute pointer positions map to the stream.
 //! - GlobalShortcuts: the stop shortcut (see `monitor`).
 
-use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use freefall_client_core::privacy::{TargetBinding, WindowInfo};
@@ -26,6 +25,8 @@ pub const DEVICE_POINTER: u32 = 2;
 pub const CURSOR_EMBEDDED: u32 = 2;
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an active capture may wait for a replacement frame after a resize.
+pub const REFRESH_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
@@ -42,8 +43,25 @@ pub fn request_path(unique_name: &str, token: &str) -> String {
 pub fn response(code: u32) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err("the user cancelled the portal dialog".into()),
-        _ => Err("the portal request failed".into()),
+        1 => Err("the user cancelled the portal dialog (permission denied)".into()),
+        other => Err(format!(
+            "the portal request failed (code {other}); check portal permissions and try again"
+        )),
+    }
+}
+
+/// Private mode requires a confirmed window stream. Never accept a monitor
+/// source or an unidentified source.
+pub fn validate_private_source(stream: &Stream) -> Result<(), String> {
+    match stream.source_type {
+        Some(SOURCE_WINDOW) => Ok(()),
+        Some(SOURCE_MONITOR) => Err("Private mode needs a window, and a whole screen was picked".into()),
+        Some(other) => Err(format!(
+            "Private mode needs a window, and the portal returned source type {other}"
+        )),
+        None => {
+            Err("Private mode requires a confirmed window stream, but the portal did not identify the source".into())
+        }
     }
 }
 
@@ -131,17 +149,6 @@ pub fn link_target(stream: &Stream, remote: &[RemoteNode]) -> Result<Link, Strin
     }
 }
 
-/// Stores the newest frame; the first one also says the stream is ready.
-/// The portal starts the stream before the compositor has drawn into it,
-/// and until then there is nothing to send and (KDE window streams) no
-/// size, so readiness waits for a frame (public #801, #398).
-pub fn publish_frame<T>(latest: &Mutex<Option<T>>, frame: T, ready: &mpsc::Sender<Result<(), String>>) {
-    let Ok(mut slot) = latest.lock() else { return };
-    if slot.replace(frame).is_none() {
-        let _ = ready.send(Ok(()));
-    }
-}
-
 /// The error for a capture stream PipeWire put in its error state, sent at
 /// once so the client stops instead of waiting out `FIRST_FRAME_TIMEOUT`.
 /// "no more input formats" means the compositor and the client found no
@@ -156,19 +163,6 @@ pub fn stream_failed(error: &str) -> String {
         )
     } else {
         format!("pipewire: the capture stream failed ({error}); capture stopped")
-    }
-}
-
-/// Waits for `publish_frame`'s first signal, a setup error from the
-/// PipeWire thread, or `timeout`.
-pub fn wait_for_first_frame(ready: &mpsc::Receiver<Result<(), String>>, timeout: Duration) -> Result<(), String> {
-    match ready.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "pipewire: timed out waiting for the first frame: no frame from the compositor in {} s",
-            timeout.as_secs()
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err("pipewire thread ended".into()),
     }
 }
 
@@ -260,58 +254,21 @@ mod tests {
     }
 
     #[test]
-    fn first_frame_supplies_missing_portal_bounds_before_ready() {
-        let stream = Stream::default();
-        let latest: Mutex<Option<[u32; 2]>> = Mutex::new(None);
-        let (tx, rx) = mpsc::channel();
-        let bounds = || stream.bounds(*latest.lock().unwrap());
-        assert_eq!(bounds(), None);
-        assert!(
-            wait_for_first_frame(&rx, Duration::ZERO)
-                .unwrap_err()
-                .contains("timed out")
-        );
-
-        publish_frame(&latest, [2, 1], &tx);
-        wait_for_first_frame(&rx, Duration::ZERO).unwrap();
-        assert_eq!(bounds(), Some([0.0, 0.0, 2.0, 1.0]));
-
-        // Later frames replace the newest one and never signal again.
-        publish_frame(&latest, [3, 1], &tx);
-        assert_eq!(bounds(), Some([0.0, 0.0, 3.0, 1.0]));
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    }
-
-    #[test]
-    fn startup_preserves_setup_errors_and_detects_worker_exit() {
-        let (tx, rx) = mpsc::channel();
-        tx.send(Err("pipewire: setup failed".into())).unwrap();
-        drop(tx);
-        assert_eq!(
-            wait_for_first_frame(&rx, Duration::ZERO).unwrap_err(),
-            "pipewire: setup failed"
-        );
-        assert_eq!(
-            wait_for_first_frame(&rx, Duration::ZERO).unwrap_err(),
-            "pipewire thread ended"
-        );
-    }
-
-    #[test]
     fn a_failed_format_negotiation_stops_at_once_with_a_clear_error() {
         // public #1495: the link fails with "no more input formats"; the
-        // stream's error state is sent on the ready channel and ends the
-        // wait right away, not after FIRST_FRAME_TIMEOUT.
-        let (tx, rx) = mpsc::channel();
+        // stream's error state fails the frame slot and ends the wait right
+        // away, not after FIRST_FRAME_TIMEOUT.
+        let slot = std::sync::Arc::new(crate::frames::FrameSlot::new());
+        let shared = slot.clone();
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let _ = tx.send(Err(stream_failed("no more input formats")));
+            shared.fail(stream_failed("no more input formats"));
         });
         let start = std::time::Instant::now();
-        let err = wait_for_first_frame(&rx, FIRST_FRAME_TIMEOUT).unwrap_err();
+        let err = slot.wait_frame(FIRST_FRAME_TIMEOUT).unwrap_err();
         worker.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
-        assert!(!err.contains("timed out"), "{err}");
+        assert!(!err.contains("no frame from the compositor"), "{err}");
         assert!(err.contains("no video format Freefall can read"), "{err}");
         assert!(err.contains("no more input formats"), "{err}");
         assert!(err.contains("capture stopped"), "{err}");
@@ -326,21 +283,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn first_frame_wait_times_out_with_a_clear_error() {
-        let (_tx, rx) = mpsc::channel::<Result<(), String>>();
-        let start = std::time::Instant::now();
-        let err = wait_for_first_frame(&rx, Duration::from_millis(50)).unwrap_err();
-        assert!(start.elapsed() >= Duration::from_millis(50));
-        assert!(err.contains("no frame from the compositor"), "{err}");
-    }
-
     /// KDE Plasma on Wayland: a window stream's portal properties carry no
     /// size (or 0 x 0). Private mode has no window until the first frame,
     /// and then the window fills the frame. A frame that arrives on the
-    /// PipeWire thread reaches the capture side through the shared slot.
+    /// PipeWire thread reaches the capture side through the shared
+    /// `FrameSlot` (public #801's case, on #365's first-frame wait).
     #[test]
     fn kde_window_stream_without_a_size_gets_its_window_from_the_first_frame() {
+        use crate::frames::{FrameSlot, RawFrame};
+        use crate::pixels::PixelFormat;
+
         let t = TargetBinding { pid: 7, start_time: 8 };
         for size in [None, Some([0, 0])] {
             let kde = Stream {
@@ -350,19 +302,24 @@ mod tests {
                 source_type: Some(SOURCE_WINDOW),
                 serial: None,
             };
-            let latest = std::sync::Arc::new(Mutex::new(None::<[u32; 2]>));
-            let (tx, rx) = mpsc::channel();
-            assert!(private_window(&kde, t, *latest.lock().unwrap()).is_empty());
+            let slot = std::sync::Arc::new(FrameSlot::private());
+            assert!(private_window(&kde, t, slot.latest_size().unwrap()).is_empty());
 
-            let shared = latest.clone();
+            let shared = slot.clone();
             let worker = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(20));
-                publish_frame(&shared, [750, 444], &tx);
+                shared.put(RawFrame {
+                    width: 750,
+                    height: 444,
+                    stride: 750 * 4,
+                    format: PixelFormat::BGRX,
+                    data: vec![0x80; 750 * 444 * 4],
+                });
             });
-            wait_for_first_frame(&rx, FIRST_FRAME_TIMEOUT).unwrap();
+            let first = slot.wait_frame(FIRST_FRAME_TIMEOUT).unwrap();
             worker.join().unwrap();
             assert_eq!(
-                private_window(&kde, t, *latest.lock().unwrap()),
+                private_window(&kde, t, Some([first.width, first.height])),
                 vec![WindowInfo {
                     owner: t,
                     rect: [0.0, 0.0, 750.0, 444.0],
@@ -407,8 +364,19 @@ mod tests {
             size: Some([0, 0]),
             ..window.clone()
         };
-        assert_eq!(empty.bounds(None), None, "a 0 x 0 size is no size");
+        assert_eq!(empty.bounds(None), None, "a 0x0 stream size is empty");
         assert_eq!(empty.bounds(Some([800, 600])), Some([0.0, 0.0, 800.0, 600.0]));
+        assert!(validate_private_source(&window).is_ok());
+        assert!(validate_private_source(&monitor).unwrap_err().contains("whole screen"));
+        let unknown = Stream {
+            source_type: None,
+            ..window.clone()
+        };
+        assert!(
+            validate_private_source(&unknown)
+                .unwrap_err()
+                .contains("did not identify")
+        );
         let w = private_window(&window, t, Some([800, 600]));
         assert_eq!(
             w,

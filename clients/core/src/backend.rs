@@ -27,7 +27,15 @@ pub trait Capture {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
-    /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
+    /// On-screen windows of password managers (`privacy::is_password_manager`),
+    /// `[x, y, w, h]` in global points: `grab` blacks them out when the plan
+    /// lists them. Default: none, for a backend that cannot list windows
+    /// (the Wayland portal hands over finished frames).
+    fn password_manager_windows(&self) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
+    /// Capture what `plan` allows: its region, masked to `plan.keep` when set,
+    /// with `plan.hide` blacked out (`privacy::black_out`) before encoding.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;

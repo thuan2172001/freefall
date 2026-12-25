@@ -41,3 +41,25 @@ import Testing
     state.connect()
     #expect(state.status == .unreachable("The brain could not start.") && !state.live)
 }
+
+/// Regression: without Live, switching mode closed the session and left the
+/// app "Not connected" with no Retry until the next request.
+@MainActor
+@Test func aModeChangeReconnectsAnOpenSessionWithoutLive() {
+    let state = onboardingState()
+    state.autoStartBrain = true
+    state.brainURL = "ws://127.0.0.1:8765/v1/session"
+    var starts = 0
+    state.ensureBrain = { _, _ in starts += 1 }  // never finishes: no socket, no input tap
+    state.mode = .background
+    #expect(starts == 0 && state.status == .off)  // nothing was open, so nothing connects
+
+    let old = ClientSession(config: SessionConfig())
+    state.session = old
+    state.mode = .guide
+
+    #expect(starts == 1)
+    #expect(state.status == .connecting)
+    #expect(state.session !== old)
+    #expect(!state.live)
+}

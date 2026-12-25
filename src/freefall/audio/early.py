@@ -93,7 +93,7 @@ class EarlyTranscriber:
     stats: EarlyStats = field(default_factory=EarlyStats)
     _heard: bool = False
     _silent: int = 0  # samples of quiet since the last voiced window
-    _snap_len: int | None = None  # bytes of the recording the running transcription covers
+    _snap_noise_db: float | None = None  # room level at the last snapshot
     _valid: bool = False  # only quiet audio arrived after the snapshot
     _task: asyncio.Task | None = None
     _rest: bytes = b""  # an incomplete window carried to the next chunk
@@ -109,10 +109,14 @@ class EarlyTranscriber:
             return "voice"
         sound = db > max(self.after_min_db, self.noise_db + self.after_margin_db)
         # Before any voice the floor follows the room freely (a fan that was
-        # already on); after it, only quiet moves it, so a soft last word
-        # cannot lift the floor over itself.
+        # already on). After it, only quiet moves it.
         if not self._heard or not sound:
             self.noise_db = 0.95 * self.noise_db + 0.05 * db
+            if self._snap_noise_db is not None:
+                # A word that grows louder can lift the floor one quiet window
+                # at a time. Keep the cap even after a discard so the rest of
+                # the word cannot be mistaken for another pause.
+                self.noise_db = min(self.noise_db, self._snap_noise_db)
         return "sound" if sound else "quiet"
 
     def feed(self, chunk: bytes, audio: bytes | bytearray | Callable[[], bytes]) -> None:
@@ -130,7 +134,7 @@ class EarlyTranscriber:
             if level == "voice":
                 self._heard = True
             self._silent = 0
-            if self._snap_len is not None and self._valid:
+            if self._valid:
                 # They went on talking, maybe softly: the early transcript is
                 # incomplete.
                 self._valid = False
@@ -148,10 +152,13 @@ class EarlyTranscriber:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # no event loop: the caller transcribes at the end as before
-        self._snap_len = len(pcm)
+        self._snap_noise_db = self.noise_db
         self._valid = True
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        # The incomplete window carried so far is part of the snapshot: from
+        # here on, only audio that arrives after it is judged against the run.
+        self._rest = b""
 
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.
@@ -159,7 +166,7 @@ class EarlyTranscriber:
         None also when the early run failed: the caller then transcribes the
         whole recording, which reports any error the usual way."""
         task, valid = self._task, self._valid
-        self._task, self._valid, self._snap_len = None, False, None
+        self._task, self._valid, self._snap_noise_db = None, False, None
         if task is None:
             return None
         if not valid:
@@ -167,6 +174,14 @@ class EarlyTranscriber:
             # one lock), so the full transcription simply queues behind it.
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            return None
+        if self._rest and self._level(self._rest) != "quiet":
+            # The recording ends with an incomplete window feed() never judged.
+            # If it carries speech, the snapshot misses it: the early transcript
+            # is dropped, and the caller transcribes everything, unpadded.
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.stats.discarded += 1
             return None
         t0 = time.perf_counter()
         try:
@@ -190,4 +205,4 @@ class EarlyTranscriber:
                     task.exception()  # retrieved: no "never retrieved" warning for a failed run
             else:
                 task.cancel()
-        self._task, self._valid, self._snap_len = None, False, None
+        self._task, self._valid, self._snap_noise_db = None, False, None

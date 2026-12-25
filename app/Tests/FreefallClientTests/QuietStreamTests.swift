@@ -80,6 +80,18 @@ import Testing
         #expect(box.frames.isEmpty && !c.snapshotPending)
     }
 
+    /// The system stopped the stream: its silence is not a quiet screen.
+    @Test func aStreamTheSystemStoppedIsNoLongerWatched() throws {
+        let (c, _) = try capturer(quiet: 0)
+        var stops = 0
+        c.onStop = { _ in stops += 1 }
+        c.startWatchdog()
+        #expect(c.watchdog != nil)
+        c.streamStopped(NSError(domain: "SCStreamErrorDomain", code: -3815))
+        drain(c)
+        #expect(c.watchdog == nil && stops == 1 && !c.stopped)
+    }
+
     @Test func theSnapshotGoesThroughTheSameMaskAndHolds() throws {
         let (c, box) = try capturer(quiet: 1.5)
         c.secureFields = { _ in .hold(.focusedUnknown) }

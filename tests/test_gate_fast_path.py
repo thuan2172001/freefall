@@ -100,7 +100,9 @@ def test_anything_else_still_asks_the_decider(element):
         if out is None:
             continue
         v, calls = out
-        assert not v.fast and calls == 1, (element, line)
+        # The decider scores it, or it always asks (credentials, signature,
+        # payment: test_gate_always_ask.py) without a score.
+        assert not v.fast and (calls == 1 or (v.force and v.action == "confirm")), (element, line)
 
 
 # Every name the review found taking the fast path, then the same
@@ -245,7 +247,7 @@ def test_sensitive_names_in_every_language_take_the_normal_path(name):
         field = el(3, "AXTextField", "Notes" if key != "title" else name, **({key: name} if key != "title" else {}))
         for line in ("press #3", 'type #3 "x"'):
             v, calls = element_verdict(field, line)
-            assert not v.fast and calls == 1, (name, key, line)
+            assert not v.fast and (calls == 1 or (v.force and v.action == "confirm")), (name, key, line)
 
 
 @pytest.mark.parametrize(

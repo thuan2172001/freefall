@@ -2,7 +2,10 @@
 
 One file per session under `runs/`. Each line is a JSON object with `t`
 (session seconds), `type` and fields. Frames are not stored, only their
-sizes and timestamps. Typed text is stored, so treat runs/ as private.
+sizes and timestamps. Typed text is never stored: every string goes through
+typed_text.scrub, which keeps only its length and a kind
+(`[typed 12 chars: password]`). The logs still hold what you asked, what the
+model said and the names of what it acted on, so they stay owner-only.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .clock import SessionClock
+from .typed_text import scrub, scrub_obj
 
 
 class Telemetry:
@@ -28,7 +32,7 @@ class Telemetry:
         self._fh = None
         if enabled:
             d = Path(runs_dir)
-            # Typed text lands here: a new runs dir and every log are owner-only.
+            # Requests and model replies land here: a new runs dir and every log are owner-only.
             # An existing dir keeps the mode its owner gave it.
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.path = d / f"{self.session_id}.jsonl"
@@ -38,8 +42,9 @@ class Telemetry:
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:
             return
-        rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}
-        self._fh.write(json.dumps(rec, default=str) + "\n")
+        rec = {"t": round(self.clock.now(), 4), "type": type_, **scrub_obj(fields)}
+        # default: an object (a parsed line) is written as its scrubbed str().
+        self._fh.write(json.dumps(rec, default=lambda o: scrub(str(o))) + "\n")
         self._fh.flush()
 
     def close(self) -> None:

@@ -20,8 +20,7 @@ struct OnboardingView: View {
     @StateObject var mic = MicrophonePermission()
     @StateObject var speech: SpeechModels
     @ViewState var flow: OnboardingFlow
-    @ViewState var keyDraft = KeychainDraft()
-    @ViewState var keyCheck: KeyCheckPhase = .idle
+    @ViewState var keyForm: OnboardingKeyForm
     @ViewState var manualOpen: Bool?
     @ViewState var apps: [String] = []
     @ViewState var guide: GuidePhase
@@ -48,7 +47,7 @@ struct OnboardingView: View {
         _flow = State(initialValue: flow)
         _guide = State(initialValue: guide)
         _speech = StateObject(wrappedValue: SpeechModels(preview: speechPreview))
-        _keyCheck = State(initialValue: keyCheck)
+        _keyForm = State(initialValue: OnboardingKeyForm(phase: keyCheck))
         _manualOpen = State(initialValue: manualOpen)
         self.previewGrants = previewGrants
         self.finish = finish
@@ -433,6 +432,7 @@ struct OnboardingView: View {
         let p = Self.permissionInfo[i]
         let isMic = i == 2
         let button = isMic && mic.status == .notDetermined ? "Allow" : "Open Settings"
+        let settingsHint = i == 0 ? ControlPermission.settingsHint() : "Opens Privacy & Security > \(p.name). Turn on Freefall there."
         return HStack(spacing: 14) {
             Image(systemName: p.icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(OB.ink)
                 .frame(width: 40, height: 40)
@@ -461,7 +461,7 @@ struct OnboardingView: View {
             .buttonStyle(current ? AnyButtonStyle(OBPrimaryButton()) : AnyButtonStyle(OBSecondaryButton()))
             .disabled(isMic && mic.requesting)
             .obControl(button == "Allow" ? "Allow \(p.name)" : "Open System Settings for \(p.name)",
-                       hint: button == "Allow" ? "macOS asks you once" : "Opens Privacy & Security > \(p.name). Turn on Freefall there.")
+                       hint: button == "Allow" ? "macOS asks you once" : settingsHint)
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 14).fill(current ? OB.cardOn : OB.card))

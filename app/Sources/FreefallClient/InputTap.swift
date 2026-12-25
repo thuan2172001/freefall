@@ -17,6 +17,12 @@ public final class UserInputTap {
     let clock: SessionClock
     var tap: CFMachPort?
     var source: CFRunLoopSource?
+    /// The system calls behind `start`; tests replace them (no permission needed).
+    var createTap: (CGEventTapCallBack, UnsafeMutableRawPointer) -> CFMachPort? = {
+        CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                          eventsOfInterest: UserInputTap.mask, callback: $0, userInfo: $1)
+    }
+    var isEnabled: (CFMachPort) -> Bool = { CGEvent.tapIsEnabled(tap: $0) }
 
     public init(clock: SessionClock) { self.clock = clock }
 
@@ -87,9 +93,7 @@ public final class UserInputTap {
             }
             return Unmanaged.passUnretained(event)
         }
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
-                                        eventsOfInterest: Self.mask, callback: cb, userInfo: ref)
-        else {
+        guard let t = createTap(cb, ref) else {
             error = "cannot create the input tap (grant Accessibility or Input Monitoring)"
             return false
         }
@@ -97,6 +101,15 @@ public final class UserInputTap {
         source = CFMachPortCreateRunLoopSource(nil, t, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
+        // Without permission macOS can return a tap that stays disabled: it
+        // would hear no Esc and no takeover, so it counts as no tap.
+        guard isEnabled(t) else {
+            stop()
+            CFMachPortInvalidate(t)
+            error = "macOS keeps the input tap disabled (grant Input Monitoring to this copy of Freefall, then reopen it)"
+            return false
+        }
+        error = nil
         return true
     }
 

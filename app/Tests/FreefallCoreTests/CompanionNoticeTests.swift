@@ -34,6 +34,15 @@ import Testing
         #expect(CompanionNotice.error(code: "task", message: slow).short == "The model took too long")
     }
 
+    @Test func aRetypeStopSaysSoAndTheCardKeepsTheReason() {
+        let retype = "Stopped: the same text was typed in 2 turns in a row without finishing the task, so it was not typed a third time (the field may now hold it twice). Check the field."
+        let n = CompanionNotice.error(code: "stuck", message: retype)
+        #expect(n.short == "Typed the same text again, so I stopped" && n.short.count <= CompanionNotice.limit)
+        #expect(n.full == retype)
+        let other = "Stopped: the same actions kept repeating without progress"
+        #expect(CompanionNotice.error(code: "stuck", message: other).short == "Stuck on the same step, so I stopped")
+    }
+
     /// A model failure says what to do next.
     @Test func aModelFailureSaysWhatToDoNext() {
         let quota = "Task failed: ProviderError: HTTP 429 from api.example.com: rate limit reached"

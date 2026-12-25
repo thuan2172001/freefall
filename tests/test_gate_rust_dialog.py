@@ -73,6 +73,5 @@ def test_cancel_in_a_delete_dialog_runs_on_windows_and_linux(monkeypatch, platfo
 def test_routine_replay_skips_a_rust_client_element_in_a_dialog():
     step = Step("press", "button", "OK")
     assert step.resolve(table(), "delete the report") is None
-    bare = [{k: v for k, v in e.items() if k != "dialog"} for e in elements()]
-    resolved = step.resolve(table(bare), "delete the report")
-    assert resolved is not None and resolved.raw == "press #2"
+    resolved = Step("press", "button", "New report").resolve(table(), "delete the report")
+    assert resolved is not None and resolved.raw == "press #1"

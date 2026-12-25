@@ -106,7 +106,16 @@ def _status(e: BaseException) -> int | None:
     if status is None and isinstance(e, ProviderError):
         m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
         status = int(m.group(1)) if m else None
+    if status is None and (resp := _error_response(e)) is not None:
+        status = resp.status_code
     return status
+
+
+def _error_response(e: BaseException):
+    """The reply behind an httpx raise_for_status() (some deciders use it)."""
+    import httpx  # here for the same reason as in _network
+
+    return e.response if isinstance(e, httpx.HTTPStatusError) else None
 
 
 def _network(e: BaseException) -> bool:
@@ -125,6 +134,8 @@ def blip_delay(exc: BaseException) -> float | None:
     for e in _chain(exc):
         if _status(e) in BLIP_STATUS:
             wait = getattr(e, "retry_after", None)
+            if wait is None and (resp := _error_response(e)) is not None:
+                wait = parse_retry_after(resp.headers.get("retry-after"))
             return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
         if _network(e):
             return BLIP_WAIT_S

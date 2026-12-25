@@ -1,9 +1,10 @@
+import AppKit
 import CoreImage
 import CoreMedia
 import Foundation
 import FreefallCore
 import ImageIO
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 /// One encoded screen frame, ready for the wire.
@@ -41,6 +42,9 @@ public struct CaptureOptions: Sendable {
     public var heartbeat: Double = 1.0
     /// Let the model see Freefall's own windows (overlay, popover).
     public var includeOwnWindows = false
+    /// Black out password manager windows (PasswordManagers) in every frame,
+    /// on the whole screen and in Private mode. On unless Settings turns it off.
+    public var hidePasswordManagers = true
     /// `screen`: the whole display, every window. `app` (Private mode): only
     /// `targetApp`'s windows, masked; nothing at all without a target app.
     public var mode: CaptureMode = .defaultMode
@@ -68,6 +72,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// The stream stopped: the system stopped it (its display slept, was
+    /// unplugged or replaced) or the user did (`stoppedByUser`). Not called
+    /// for `stop()`.
+    public var onStop: ((Error) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
@@ -176,11 +184,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         try await s.startCapture()
         stream = s
         lastRegionCheck = clock.now()
-        queue.async { [self] in
-            snapshotFilter = filter
-            lastCallback = clock.now()
-            if !stopped { startWatchdog() }
-        }
+        beginWatchdog(filter: filter)
         if stopped { stop() }  // stop() raced the asynchronous start
     }
 
@@ -445,7 +449,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
                 try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                self.setSnapshotFilter(filter)  // quiet-stream snapshots see the same windows
             }
         }
     }
@@ -455,10 +459,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stopLock.lock()
         _stopped = true
         stopLock.unlock()
-        queue.async { [self] in
-            watchdog?.cancel()
-            watchdog = nil
-        }
+        stopWatchdog()
         let s = stream
         stream = nil
         Task { try? await s?.stopCapture() }
@@ -484,7 +485,34 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func wireMaskLog() {
         SecureFieldMask.shared.onLog = { [weak self] in self?.onLog?($0) }
     }
-    public static let needsAccessibility = "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > Accessibility."
+    public static let needsAccessibility = accessibilityMessage(page: ControlPermission.page())
+
+    /// Names the page that holds the switch on this macOS: Device Control and
+    /// Data Access on 27.0 to 27.2, not Accessibility (public #1582, #1595).
+    static func accessibilityMessage(page: String) -> String {
+        "Freefall needs Accessibility access to hide password fields, so no screen is sent until it is allowed in System Settings > Privacy & Security > \(page)."
+    }
+
+    /// Password manager windows on screen now (Quartz points), blacked out
+    /// with the password fields. Replaceable in tests.
+    var passwordManagerWindows: () -> [CGRect] = {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        return PasswordManagers.rects(list ?? []) { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    }
+
+    /// The list read for the previous frame: it was current before this
+    /// frame's pixels were captured.
+    var lastPasswordManagerWindows: [CGRect] = []
+
+    /// The windows read before this frame was captured (the last read) and
+    /// now, after it arrived: a vault that opened or closed in between is
+    /// blacked out either way.
+    func hiddenWindows() -> [CGRect] {
+        guard options.hidePasswordManagers else { return [] }
+        let now = passwordManagerWindows()
+        defer { lastPasswordManagerWindows = now }
+        return lastPasswordManagerWindows + now
+    }
 
     /// The fields to mask, or nil when this frame is held.
     func maskFields(_ scope: SecureFieldMask.Scope) -> [CGRect]? {
@@ -513,8 +541,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+    public func stream(_ stream: SCStream, didStopWithError error: Error) { streamStopped(error) }
+
+    /// The system stopped the stream. The session starts a new capture; until
+    /// then the watchdog must not take the dead stream's silence for a quiet
+    /// screen and send pictures of its old display.
+    func streamStopped(_ error: Error) {
+        stopWatchdog()
         onError?("capture stopped: \(error.localizedDescription)")
+        onStop?(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -572,12 +607,38 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func beginWatchdog(filter: SCContentFilter) {
+        queue.async { [self] in
+            snapshotFilter = filter
+            lastCallback = clock.now()
+            if !stopped { startWatchdog() }
+        }
+    }
+
+    private func setSnapshotFilter(_ filter: SCContentFilter) {
+        queue.async { self.snapshotFilter = filter }
+    }
+
     func startWatchdog() {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + options.heartbeat, repeating: max(0.1, options.heartbeat / 2))
         t.setEventHandler { [weak self] in self?.quietTick() }
         t.resume()
         watchdog = t
+    }
+
+    /// The user stopped sharing (the menu bar's screen sharing menu), not the
+    /// system. ScreenCaptureKit's own code: never the localized text.
+    static func stoppedByUser(_ error: Error) -> Bool {
+        let e = error as NSError
+        return e.domain == SCStreamError.errorDomain && e.code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func stopWatchdog() {
+        queue.async { [self] in
+            watchdog?.cancel()
+            watchdog = nil
+        }
     }
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
@@ -621,7 +682,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
             guard let id = bound, boundAlive(id), let fields = maskFields(.app(id.pid)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
+            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
+                                      area: area)
             guard let out = Self.maskedJPEG(image, windows: appWindows(id.pid),
                                             width: width, height: height, area: area, quality: options.jpegQuality, context: ci)
             else { return }
@@ -631,7 +693,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             guard boundAlive(id) else { return }
         } else {
             guard let fields = maskFields(.screen(front: Apps.frontmost?.processIdentifier)) else { return }
-            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
+            let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields + hiddenWindows(), width: width, height: height,
+                                      area: area)
             jpeg = Self.jpeg(image, quality: options.jpegQuality, context: ci)
         }
         guard let jpeg, !stopped else { return }

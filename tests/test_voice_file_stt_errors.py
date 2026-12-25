@@ -36,7 +36,7 @@ def silence(seconds):
     return b"\x00\x00" * int(RATE * seconds)
 
 
-def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
+def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1", *, final_only=False):
     wav = tmp_path / "request.wav"
     write_wav(wav, pcm, RATE)
     script = tmp_path / "script.txt"
@@ -45,7 +45,12 @@ def run(tmp_path, monkeypatch, pcm, base_url="http://127.0.0.1:8000/v1"):
     monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", base_url)
     monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "test-key")  # keyless works too once #101 lands
     conf = tmp_path / "c.toml"
-    conf.write_text(f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n')
+    settings = f'data_dir = "{tmp_path.as_posix()}"\nruns_dir = "{(tmp_path / "runs").as_posix()}"\n'
+    if final_only:
+        # A slow WAV replay can otherwise spend the scripted replies on
+        # partial or speculative transcriptions before either final arrives.
+        settings += 'partial_every_s = 60.0\nstt_early = "off"\n'
+    conf.write_text(settings)
     _fake_capture(monkeypatch)
     return main(
         [
@@ -183,8 +188,9 @@ def test_speech_meant_for_someone_else_is_no_utterance_not_a_failure(tmp_path, m
 
 def test_a_later_utterance_that_works_still_runs_the_task(tmp_path, monkeypatch, capsys):
     answers = iter([httpx.Response(503), httpx.Response(200, json={"text": "Open a new tab."})])
-    with mocked(lambda req: next(answers)):
-        code = run(tmp_path, monkeypatch, TWO_UTTERANCES)
+    with mocked(lambda req: next(answers)) as client:
+        code = run(tmp_path, monkeypatch, TWO_UTTERANCES, final_only=True)
+    assert client.call_count == 2
     out = capsys.readouterr().out
     assert code == 0, out
     assert "task: Open a new tab." in out and "speech-to-text failed" not in out

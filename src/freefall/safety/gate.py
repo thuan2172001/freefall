@@ -39,8 +39,12 @@ the lists, digits, or a script it does not cover). The name floor must be
 empty too. Everything else takes the normal path.
 
 `confirmations=False` (the user turned confirmations off) turns every
-`confirm` into `allow`, except quit and close shortcuts (CLOSE_COMBOS),
-which still ask; deny rules still apply.
+`confirm` into `allow`, except for credentials, signatures and payments
+(`always_ask`): typing into a password or sign-in field, pressing a sign-in,
+sign, pay, buy or checkout control, typing into a card field, or drawing with
+the mouse in a task about a signature. Those ask every time, whatever the
+risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too. Deny
+rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -59,10 +63,11 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
+    NAME_KEYS,
     Command,
     command_element,
     describe_command,
@@ -70,11 +75,12 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    element_role,
     quote,
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -1388,20 +1394,24 @@ def normalize_for_deny(text: str) -> str:
     # reading it another way can only add a deny.
     # main's reading before #340 (ansi_c_strings_v1) comes first and as it
     # was, so this is never laxer than main.
-    readings = dict.fromkeys(
-        [ansi_c_strings_v1(out)]
-        + [
-            ansi_c_strings(out, q, c, legacy)
-            for q, c, legacy in (
-                (True, True, False),
-                (True, False, False),
-                (True, True, True),
-                (True, False, True),
-                (False, True, False),
-                (False, False, False),
-            )
-        ]
-    )
+    # All seven readings are identical without dollar-quoted strings. Avoid
+    # parsing the same text repeatedly, but still undo plain quotes and escapes.
+    readings: Iterable[str] = (out,)
+    if "$'" in out or '$"' in out:
+        readings = dict.fromkeys(
+            [ansi_c_strings_v1(out)]
+            + [
+                ansi_c_strings(out, q, c, legacy)
+                for q, c, legacy in (
+                    (True, True, False),
+                    (True, False, False),
+                    (True, True, True),
+                    (True, False, True),
+                    (False, True, False),
+                    (False, False, False),
+                )
+            ]
+        )
     done = []
     for r in readings:
         r = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", r)
@@ -1442,7 +1452,7 @@ SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown
 # Text inputs as the clients report them (macOS AX roles; "field", "combobox"
 # and "document" from Windows UIA and Linux AT-SPI). Return in one can send a
 # message, submit a form or post: a chat composer is a text area like any
-# other (dev #353).
+# other.
 TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
 # Single-line inputs, where a search or address field's Return only searches
 # or opens the address. A text area or document is never one of these.
@@ -1715,6 +1725,10 @@ FAST_VERBS = {"el_press", "el_type"}
 # focus, the client refuses the line with this error instead of clicking or
 # typing at the element's centre, and the brain checks it the normal way.
 AX_FOCUS_FAILED = "ax_focus_failed"
+# A client refuses to type into a password field unless the line carries
+# `confirmed` (the user said yes to it); the brain then asks and sends it
+# again with the yes.
+SECURE_FIELD = "secure_field"
 # Names of fields that take credentials, payment, identity or recovery
 # details. Matched as substrings of every `readings()` copy of every name
 # (normalized, casefolded, marks stripped, lookalike letters as Latin), so a
@@ -1780,6 +1794,433 @@ _SENSITIVE_OTHER = (
     "소유자|명의|복구|시드|문구|비밀"
 )
 SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
+# Actions that ask every time, even with confirmations off (the Freefall
+# lead's rule): entering credentials, signing, and paying. Matched on every
+# `readings()` copy of the names of what the action lands on (the element,
+# its dialog, the focused field), never on typed text. Sends and deletes are
+# not here: they follow the confirmations switch.
+_CREDENTIAL_NAMES = (
+    r"\bpass(?:word|code|phrase|wort)s?\b|\bpwd\b|\b(?:enter (?:your |the )?)?pin (?:code|number)\b|\benter (?:your |the )?pin\b|"
+    r"kennw|wachtw|contrase|\bsenha|mot de passe|"
+    r"\b(?:user ?name|login|log ?in|logon|sign ?in|signin|credentials?|apple ?id)\b|"
+    r"benutzername|\bidentifiant|nom d'utilisateur|nombre de usuario|nome utente|gebruikersnaam|nazwa uzytkownika|"
+    r"iniciar sesi|se connecter|\banmeld|einlogg|\bentrar\b|\baccedi\b|\binloggen\b|\bzaloguj|"
+    r"one[- ]time (?:code|password)|\botp\b|\b2fa\b|two[- ]factor|verification code|"
+    r"\bauth(?:entication|orization)? code|\b(?:\d|four|six|eight)[- ]digit code|"
+    r"(?:api|secret|private|access) (?:key|token)|seed phrase|recovery phrase|mnemonic|"
+    r"парол|\bлогин|\bвойти\b|\bвход\b|كلمة المرور|كلمة السر|تسجيل الدخول|पासवर्ड|लॉग इन|लॉगिन|साइन इन|"
+    r"密码|密碼|登录|登入|パスワード|ログイン|サインイン|暗証|비밀번호|로그인|암호(?!화)"
+)
+_SIGNATURE_NAMES = (
+    r"signatur|\be-?sign|\bsign(?:ing|ed)?\b(?!\s*-?\s*(?:in|up|out|on|off)\b)|"
+    r"unterschr|\bfirm(?:ar|a|e)\b|firma (?:aqu|digital|electr)|\bassin(?:ar|e|atura)\b|\bsign(?:er|e)\b|"
+    r"autograph|\binitials?\b|"
+    r"подпис|توقيع|हस्ताक्षर|签名|簽名|署名|서명"
+)
+_PAYMENT_NAMES = (
+    r"\bpay(?:s|ing|ment|ments)?\b|paypal|\bbuy(?:s|ing)?\b|purchas|check[- ]?out|\bpre-?orders?\b|"
+    r"\b(?:place|complete|confirm|submit) (?:an? |the |your |my )?orders?\b|\border now\b|"
+    r"\bsubscribe\b|\b(?:start|begin|activate|confirm) (?:a |an |the |your |my )?(?:paid )?subscription|"
+    r"\b(?:start|begin|try) (?:a |the |your |my )?(?:\d+[- ]day )?(?:free )?trial\b|\btry (?:it |\w+ )?(?:for )?free\b|"
+    r"\bupgrade\b(?! (?:available|complete|completed|later|details|notes|guide|history|log|failed|in progress)\b)|"
+    r"\brent\b|\bdonat(?:e|ion)|\bbook (?:now|it)\b|\b(?:confirm|complete) (?:the |your |my )?booking|"
+    # Subscribe, Rent and Reorder charge money with or without a price shown
+    # (the Freefall lead): the same in the other languages of the offline
+    # check. Reordering a list, tabs or rows is not a purchase.
+    r"\bre-?order\b(?! (?:the |a |this |these |your |my )?(?:list|items?|columns?|rows?|tabs?|layers?|pages?|slides?|sections?|fields?|cards?|songs?|tracks?|photos?)\b)|"
+    r"\border (?:it )?again\b|"
+    r"\babonnier|s'abonner|s’abonner|\babonne[rz]\b|\bsuscri(?:bir|be|ba)|\bassine\b|\babbonati\b|\babbonarsi\b|"
+    r"\babonneren\b|\bsubskryb|\bprenumerera|\bpredplat|\belofizet|\bberlangganan|\babone ol|[dđ]ang ky goi|"
+    r"подписаться|оформить подписку|اشترك|सदस्यता ल|订阅|訂閱|購読|구독|"
+    r"\bmieten\b|\bausleihen\b|\blouer\b|\balquilar\b|\balugar\b|\bnoleggia|\bhuren\b|\bwypozycz|\bkirala\b|"
+    r"\bsewa\b|\bhyr\b|\bvuokraa\b|\bpujcit\b|\bkolcsonz|\bthue\b|арендовать|взять напрокат|استئجار|"
+    r"किराए पर|租用|租借|レンタル|대여|"
+    r"erneut bestellen|nachbestellen|commander (?:a|de) nouveau|volver a pedir|pedir de nuevo|"
+    r"(?:pedir|encomendar|comprar) novamente|\briordina|opnieuw bestellen|zamow ponownie|tekrar siparis|"
+    r"pesan lagi|bestall igen|znovu objednat|ujrarendel|\bmua lai\b|повторить заказ|заказать снова|"
+    r"إعادة الطلب|再次购买|再来一单|再次購買|再購入|もう一度注文|재주문|다시 주문|"
+    r"(?:credit|debit|bank) card|card ?number|card ?holder|name on (?:the )?card|\bcvv|\bcvc|security code|\biban\b|"
+    r"\bexpir(?:y|ation)(?: date)?\b|\bexp\.? date|\bvalid (?:thru|through|until)\b|\bmm ?/ ?yy\b|"
+    r"kartennummer|karteninhaber|ablaufdatum|g[uü]ltig bis|num[eé]ro de (?:la )?carte|titulaire de la carte|"
+    r"date d'expiration|n[uú]mero de (?:la )?tarjeta|titular de la tarjeta|fecha de (?:caducidad|vencimiento)|"
+    r"n[uú]mero do cart[aã]o|data de validade|numero (?:della )?carta|data di scadenza|kaartnummer|vervaldatum|"
+    r"numer karty|data waznosci|kart numarasi|son kullanma|nomor kartu|masa berlaku|kortnummer|utgangsdatum|"
+    r"kortin numero|voimassaoloaika|voimassa asti|cislo karty|platnost (?:karty|do)|kartyaszam|lejarat|số thẻ|ngay het han|"
+    r"номер карты|срок действия|رقم البطاقة|تاريخ الانتهاء|कार्ड नंबर|समाप्ति तिथि|卡号|卡號|有效期|カード番号|有効期限|"
+    r"카드 ?번호|유효 ?기간|\brouting number|\baccount number|\bsort code|"
+    r"(?:bank|wire|money) transfer|transfer (?:money|funds)|send money|"
+    # Found in review: renewals, paid tiers and plans,
+    # bids and offers, wallets, tips, pledges and reservations.
+    r"\brenew\b|\b(?:join|get|go|try|unlock|buy|start|upgrade to) (?:\w+ )?(?:premium|pro|plus|gold|vip)\b|"
+    r"\bbecome an? (?:member|subscriber|sponsor|patron|supporter)\b|\bjoin now\b|"
+    r"\b(?:choose|select|change|pick|activate|switch) (?:a |an |the |this |that |your |my )?(?:\w+ )?plan\b|"
+    r"\bswitch to (?:annual|yearly|monthly)\b|"
+    r"\bplace (?:a |an |your |my )?bid\b|\bbid now\b|\bmake (?:a |an |your |my )?offer\b|"
+    r"\bclaim (?:the |this |your |my )?(?:\w+ )?(?:offer|deal|discount)\b|"
+    r"\badd (?:funds|money|credit|balance)\b|\btop[- ]?up\b|\brecharge\b|"
+    r"\bpledge\b|\bsponsor\b|\b(?:add|leave|send|give) (?:a |an )?tip\b|\btip (?:the |your )?(?:creator|host|driver|author)\b|"
+    r"\breview (?:your |my |the )?order\b|"
+    r"\bpagar\b|\bpago\b|\bcomprar|\bpayer\b|paiement|\bachet(?:er|ez)\b|\bachat|bezahl|zahlung|\bzahlen\b|\bkaufen|"
+    r"\bbestellen|pagamento|оплат|купить|заказать|دفع|شراء|भुगतान|खरीद|"
+    # The same in Hindi typed in Latin script: "Bhugtan karein", "Abhi
+    # kharidein", "Order karo" (Pay, Buy now, Place order).
+    r"\bbhugtaa?n\b|\bkhar(?:i|ee)d(?:o|iye|ein|en|na)\b|\bkhar(?:i|ee)d (?:lo|lijiye|len|lein|do|dijiye|dein)\b|"
+    # Not putting a list in order ("Alphabetical order karo").
+    rf"{SORTED_ORDER}\border (?:place )?(?:karo|kardo|karein|karen|kijiye|kar (?:do|dijiye|dein|den))\b|"
+    r"支付|付款|购买|購買|下单|購入|支払|注文|결제|구매|주문|"
+    # Buy, Place order and Checkout in the other languages of the offline
+    # check: de, fr, es/pt, it, nl, pl, tr, id, sv, fi, cs, hu, vi, ru, ar,
+    # hi, zh, ja.
+    r"zur kasse|bestellung (?:abschicken|absenden|aufgeben|abschliessen)|kauf abschl|"
+    r"\bcommandez\b|commander maintenant|(?:passer|valider|confirmer) (?:la |ma |votre )?commande|"
+    r"(?:finalizar|confirmar|completar|realizar|efetuar|concluir|tramitar) (?:la |a |tu |sua )?compra\b|(?:realizar|hacer|tramitar|confirmar|finalizar|fazer|efetuar|enviar) (?:el |o |mi |meu |seu )?pedido|"
+    r"\bacquist|\bpaga\b|alla cassa|(?:effettua|conferma|invia) (?:l'|l’|il )?ordine|"
+    r"\bkopen\b|afreken|bestelling plaatsen|"
+    r"\bkup (?:teraz|ter)\b|\bkupuj|zamawiam|\bzamow|"
+    r"sat[ıi]n al|hemen al|\bsiparis(?:i|ini)? (?:ver|tamamla|onayla|olustur)|\bbeli\b|\bbayar\b|"
+    r"\bkop (?:nu|direkt)\b|slutfor kop|lagg bestallning|\bosta\b|\btilaa\b|"
+    r"\bkoupit|\bobjedn|zaplatit|vasarl|megrendel|\bmua (?:ngay|lai)\b|[dđ]at hang|thanh toan|"
+    r"оформить|к оформлению|оформлени[ея] заказа|(?:совершить|подтвердить|завершить) покупку|"
+    r"اشتر|اطلب|[إا]تمام (?:الطلب|الشراء|الدفع)|ऑर्डर (?:कर|दें|प्लेस)|चेकआउट|"
+    r"结算|結算|结账|結帳|提交订单|提交訂單|レジ"
+)
+SIGNATURE = re.compile(_SIGNATURE_NAMES, re.I)
+# A money amount: "$4.99", "4,99 €", "USD 20", "€9.99/month".
+_AMOUNT = (
+    r"(?:(?:us|ca|au|nz|hk|s)?[$€£¥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|inr|rub|chf|cad|aud)\b)\s*\d[\d.,\s]*"
+    r"|\d[\d.,\s]*\s*(?:[$€£¥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|inr|rub|chf|cad|aud|dollars?|euros?)\b)"
+)
+# A button that is only a price ("$4.99", "4,99 € / month"), and a transfer
+# with an amount ("Transfer $50").
+_PRICE = re.compile(
+    rf"^\s*(?:{_AMOUNT})\s*(?:/\s*(?:mo|month|yr|year|week|wk)\.?|(?:per|a) (?:month|year|week))?\s*$"
+    rf"|\btransfer\b.*(?:{_AMOUNT})|(?:{_AMOUNT}).*\btransfer\b"
+    # "Send $20", "Tip $5", "Pledge €10", "Bid $40"
+    rf"|\b(?:send|tip|pledge|bid|give|donate)\b.*(?:{_AMOUNT})"
+    # "Install for $2.99", "Get – $0.99", "Unlock all for 4,99 €"
+    rf"|\bfor (?:only |just )?(?:{_AMOUNT})|^\s*(?:install|get|download|unlock|join|continue)\b.*(?:{_AMOUNT})",
+    re.I,
+)
+# Words that buy only as the whole button: "Commander" orders, "Total
+# Commander" and "Commander One" are apps.
+_WHOLE_PAYMENT = re.compile(
+    # "Get" is the App Store's buy or install button; "Get started" is not.
+    # "Tip" and "Reserve" alone, or "Reserve now" and "Reserve a table".
+    r"^\s*(?:commander|get|tip|reserve(?: now| (?:a|an|the|this|your|my) \w+)?)\s*[.!]?\s*$",
+    re.I,
+)
+ALWAYS_ASK_NAMES = (
+    ("credentials", re.compile(_CREDENTIAL_NAMES, re.I)),
+    ("signature", SIGNATURE),
+    ("payment", re.compile(_PAYMENT_NAMES, re.I)),
+    ("payment", _PRICE),
+    ("payment", _WHOLE_PAYMENT),
+)
+# A PIN field: "PIN" in capitals only, so a "Pin" (pin to top) button does
+# not ask.
+_PIN = re.compile(r"\bPIN\b")
+# Names that carry an always-ask word but do not enter credentials, sign or
+# pay: forgotten-password links, show/hide password toggles, and checking
+# out a branch. Taken out of the name before matching.
+_NOT_ALWAYS = re.compile(
+    r"\bforgot(?:ten)? (?:your |my |the )?(?:password|passcode|user ?name|login|pin)\b\??"
+    r"|\b(?:show|hide|reveal|view) (?:the )?password\b"
+    r"|\bcheck ?-?out (?:a |the |this )?(?:new )?(?:branch|tag|commit|revision|files?|remote|pr|pull request)\b"
+    r"|\bgit checkout\b",
+    re.I,
+)
+
+
+def split_name(text: str) -> str:
+    """`text` with hyphens and underscores as spaces and camelCase split:
+    loginButton, btnSignIn, buy_now and Log-in read as words."""
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return re.sub(r"[-_]+", " ", s)
+
+
+# Roles of a password field: macOS AXSecureTextField (role or subrole, as the
+# client reports the focused field), and "password" in the Windows (UIA
+# IsPassword) and Linux (AT-SPI password text) clients' element tables.
+SECURE_ROLES = ("secure", "password")
+
+
+def always_ask_category(text: str, *masks: re.Pattern) -> str:
+    """The always-ask category `text` names (credentials, signature,
+    payment), or "". `masks`: words taken out of every reading first."""
+    if _PIN.search(text) or _PIN.search(split_name(text)):
+        return "credentials"
+    for t in dict.fromkeys((text, split_name(text))):
+        for r in readings(t):
+            r = _NOT_ALWAYS.sub(" ", r)
+            for m in masks:
+                r = m.sub(" ", r)
+            for name, pattern in ALWAYS_ASK_NAMES:
+                if pattern.search(r):
+                    return name
+    return ""
+
+
+# A review of this rule found 26 of 83 everyday lines asking with
+# confirmations off (tests/gate_replay_cases.py). What a name means depends
+# on what carries it, so the names count by the kind of element:
+# - a cell (a spreadsheet's or a list's content) never asks by its name;
+# - text, a heading or an image counts only for signing and paying (text
+#   that says "Sign in" enters nothing), and the button around it decides too;
+# - a link, tab, row or menu item is named for the page or list it opens:
+#   "Payments", "Payment methods", "Passwords", "Login Items" and "Apple ID"
+#   open settings and lists, so those nouns are taken out of its name;
+# - a text field counts by its own name only (not an ancestor's); a search,
+#   message or comment field never asks by its name ("Search payments",
+#   "Message #login-issues"); and words that only buy as something you
+#   press (Rent, Subscribe, Upgrade, Donate) do not count in a field name;
+# - anything else (a button, a checkbox, an unknown role) counts as before.
+# A password field asks by its role, whatever it is named.
+_CELL_ROLES = {"cell"}
+_TEXT_ROLES = {"statictext", "text", "heading", "image"}
+_NAV_ROLES = {
+    "link",
+    "tab",
+    "row",
+    "outlinerow",
+    "menuitem",
+    "menu item",
+    "listitem",
+    "list item",
+    "treeitem",
+    "tree item",
+}
+_FIELD_ROLES = {"textfield", "textarea", "searchfield", "combobox", "securetextfield", "field", "document"}
+_NAV_NOUNS = re.compile(
+    r"\b(?:payments|payment (?:methods?|settings|history|options|details|info(?:rmation)?|successful|received|"
+    r"failed|pending|due)|passwords|passcodes|passkeys?|login items?|apple id|credentials|user ?names|"
+    r"signatures|subscriptions|purchases|purchased|billing)\b",
+    re.I,
+)
+_PRESS_ONLY = re.compile(
+    r"\brent\b|\bsubscri(?:be|bed|bing|ption)s?\b|\bupgrade\b|\bdonat(?:e|ion)s?\b|\bbook (?:now|it)\b|"
+    r"\bre-?order\b|\btrial\b|\btry\b",
+    re.I,
+)
+_FREE_TEXT = re.compile(
+    r"^\s*(?:search|find|filter|message|reply|comment|add a comment|write|compose|chat|ask|post|tweet|"
+    r"send a message|type a message)\b",
+    re.I,
+)
+_CREDENTIALS_MASK = re.compile(_CREDENTIAL_NAMES, re.I)
+# Weak names: a card or signature field only on a card form or a signing
+# page. An expiry date may be a shared link's or a coupon's, Firma is also
+# "company" (German, Polish), Initials may be a name field. Each asks only
+# when the screen (another element), its dialog or the task names the same
+# category; "Initial here", "Firma aquí" and "MM/YY" ask on their own.
+_WEAK = re.compile(
+    r"\bexpir(?:y|ation|es|ing)?(?: date)?\b|\bexp\.? date|\bvalid (?:through|until)\b|"
+    r"\bfirm[ae]\b(?! (?:aqu|digital|electr|qui|ici))|\binitials?\b(?! here\b)",
+    re.I,
+)
+# Buttons in a dialog that leave it as it is: the dialog rule passes them by
+# like Cancel ("Later" on "Upgrade to Pro", "Got it" on "Payment received").
+# Next moves to the next step; the step that signs or pays asks by its own
+# name. A settings dialog ("Payment settings") is about settings.
+_DIALOG_PASSES = re.compile(
+    r"^(?:later|maybe later|remind me later|not now|got it|ok,? got it|no,? thanks|skip|skip for now|"
+    r"next|previous|back|learn more|more info|details|help)$",
+    re.I,
+)
+_DIALOG_SETTINGS = re.compile(r"\b(?:settings|preferences)\b", re.I)
+
+
+def _kind(el: dict) -> str:
+    """cell, text, nav, field or press: how an element's names count."""
+    role = element_role(el)
+    if role in _CELL_ROLES:
+        return "cell"
+    if role in _TEXT_ROLES:
+        return "text"
+    if role in _NAV_ROLES:
+        return "nav"
+    if role in _FIELD_ROLES or text_field(el):
+        return "field"
+    return "press"
+
+
+def _named(el: dict, kind: str) -> tuple[list[str], tuple[re.Pattern, ...]]:
+    """The names that count for an element of `kind`, and the words taken
+    out of them."""
+    if kind == "cell":
+        return [], ()
+    if kind == "field":
+        own = [v.strip() for k in NAME_KEYS if isinstance(v := el.get(k), str) and v.strip()]
+        if element_role(el) == "searchfield" or any(_FREE_TEXT.match(n) for n in own):
+            return [], ()
+        return own, (_PRESS_ONLY,)
+    if kind == "text":
+        return element_names(el), (_NAV_NOUNS, _CREDENTIALS_MASK)
+    if kind == "nav":
+        return element_names(el), (_NAV_NOUNS,)
+    return element_names(el), ()
+
+
+def _strong_categories(screen: Sequence[dict]) -> set[str]:
+    """The categories elements on the screen name without a weak name."""
+    out: set[str] = set()
+    for e in screen:
+        if not isinstance(e, dict):
+            continue
+        if secure_field(e):
+            out.add("credentials")
+        for n in element_names(e) + [element_dialog(e)]:
+            if n and (cat := always_ask_category(n, _WEAK)):
+                out.add(cat)
+    return out
+
+
+def _says(text: str, category: str) -> bool:
+    return bool(text) and always_ask_category(text, _WEAK) == category
+
+
+def _container(el: dict, screen: Sequence[dict]) -> dict | None:
+    """The smallest button-like element on the screen around `el`'s centre."""
+    try:
+        cx, cy = el["x"] + el["w"] / 2, el["y"] + el["h"] / 2
+    except (KeyError, TypeError):
+        return None
+    best = None
+    for e in screen:
+        if not isinstance(e, dict) or e is el or _kind(e) not in ("press", "nav"):
+            continue
+        try:
+            inside = e["x"] <= cx < e["x"] + e["w"] and e["y"] <= cy < e["y"] + e["h"]
+            area = e["w"] * e["h"]
+        except (KeyError, TypeError):
+            continue
+        if inside and (best is None or area < best[0]):
+            best = (area, e)
+    return best[1] if best else None
+
+
+def secure_field(el: object) -> bool:
+    """A password field, on any platform."""
+    if not isinstance(el, dict):
+        return False
+    role = f"{el.get('role') or ''} {el.get('subrole') or ''}".lower()
+    return any(k in role for k in SECURE_ROLES) or el.get("secure") is True
+
+
+# Roles of a field that takes typed text, on every client.
+TEXT_FIELD_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "password",
+}
+
+
+def text_field(el: object) -> bool:
+    """A field that takes typed text (a password field included)."""
+    return isinstance(el, dict) and (el.get("role") in TEXT_FIELD_ROLES or secure_field(el))
+
+
+def _quoted_name(described: str) -> str:
+    """The name in `button "$4.99"` (element_describe), so a name that must
+    be the whole text (a price) is read on its own."""
+    m = re.fullmatch(r'\S+ "(.*)"', described.strip())
+    return m.group(1) if m else ""
+
+
+def always_ask_target(el: object, screen: Sequence[dict] = (), context: str = "", weak: bool = False) -> str:
+    """Why acting on element `el` always asks, or "". `screen`: the other
+    elements on the screen (this turn's table), `context`: the task; either
+    can make a weak name ask. `weak`: count weak names without them (the
+    brain's first look, before the gate has the task)."""
+    if not isinstance(el, dict):
+        return ""
+    if secure_field(el):
+        return f"credentials: {element_describe(el)} is a password field"
+    kind = _kind(el)
+    names, masks = _named(el, kind)
+    strong: set[str] | None = None
+
+    def counts(cat: str, *texts: str) -> bool:
+        # A weak name counts when the screen, the dialog or the task names
+        # the same category without one.
+        nonlocal strong
+        if weak or any(always_ask_category(t, *masks, _WEAK) for t in texts):
+            return True
+        if strong is None:
+            strong = _strong_categories([e for e in screen if e is not el])
+        return cat in strong or _says(element_dialog(el), cat) or _says(context, cat)
+
+    for n in names:
+        if (cat := always_ask_category(n, *masks)) and counts(cat, n):
+            return f"{cat}: {element_describe(el)}"
+    if kind == "text" and screen and (box := _container(el, screen)) is not None:
+        # Text inside a button: a click on it presses the button.
+        if why := always_ask_target(box, (), context, weak):
+            return why
+    # A button in a sign-in, signing or payment dialog ("Confirm payment of
+    # $40"), unless it backs out (Cancel) or leaves it as it is (Later, Got
+    # it, Next), or the dialog is a settings pane.
+    dialog = element_dialog(el)
+    name = element_name(el)
+    if (
+        dialog
+        and kind != "cell"
+        and not BACKS_OUT.match(name)
+        and not _DIALOG_PASSES.match(name.strip())
+        and not _DIALOG_SETTINGS.search(dialog)
+        and (cat := always_ask_category(dialog))
+        and counts(cat, dialog)
+    ):
+        return f"{cat}: {element_describe(el)} in dialog {quote(dialog[:80])}"
+    return ""
+
+
+def _described(under: str) -> dict | None:
+    """`button "Pay now"` (element_describe) as an element: role and title."""
+    m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
+    return {"role": m.group(1), "title": m.group(2)} if m else None
+
+
+TAB_UNREAD = "the text moves focus with Tab or Escape and goes on typing into a field the gate cannot name"
+BREAK_UNREAD = (
+    "the text presses Enter in a single-line or unknown field and goes on typing into a field the gate cannot name"
+)
+
+
+def _breaks_then_goes_on(text: str) -> bool:
+    """A line break followed by more than line breaks."""
+    for i, ch in enumerate(text):
+        if ch in LINE_BREAKS:
+            return any(c not in LINE_BREAKS for c in text[i + 1 :])
+    return False
+
+
+def lands_blind(cmd: Command) -> bool:
+    """A line that lands on something the brain names from the screen: a
+    pixel click, double click or drag, holding or releasing the mouse, and
+    Space or Return (pressed, held or typed) on whatever has focus. Element
+    lines carry their element; a scroll, a move or a shortcut presses
+    nothing."""
+    v, a = cmd.verb, cmd.args
+    if v in ("click", "double", "drag"):
+        return True
+    if v in ("hold", "release") and a.get("key") in ("mouse", "all"):
+        return True
+    return presses_focus(cmd) and command_element(cmd) is None
+
+
+def _goes_on_after_leaving(text: str) -> bool:
+    """Typed text that can move focus out of the field (Tab, backtab,
+    Escape) and then types or presses more: the rest lands in a field the
+    gate cannot name."""
+    i = leaves_field_at(text)
+    return i >= 0 and any(ch in LINE_BREAKS or unicodedata.category(ch) != "Cc" for ch in text[i + 1 :])
+
+
 # Scripts of the languages the word lists cover. A name in any other script
 # (Greek, Thai, Hebrew ...) is not understood, so it takes the normal path.
 _KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
@@ -1823,6 +2264,13 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    # Asks even with confirmations off: credentials, signatures and payments
+    # (SafetyGate.always_ask), and the brain's own check that a later turn is
+    # about to send a message again (public #95).
+    force: bool = False
+    # The user said yes to this line (finalize). Sent to the client as
+    # `confirmed`: a client types into a password field only with it.
+    confirmed: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -2072,6 +2520,45 @@ class SafetyGate:
         return ""
 
     @staticmethod
+    def always_ask(
+        cmd: Command, under: str = "", targets: Sequence[dict] = (), context: str = "", screen: Sequence[dict] = ()
+    ) -> str:
+        """Why the action asks even with confirmations off, or "": it enters
+        credentials (a password field, a sign-in field or button), signs, or
+        pays, by the names of what it lands on; or it draws with the mouse
+        (drag, hold or release mouse) in a task about a signature.
+        `screen`: every element of this turn's table."""
+        if cmd.verb not in CHECK_VERBS and not (
+            cmd.verb in ("hold", "release")
+            and cmd.args.get("key") in ("mouse", "all")
+            # Holding Return or Space presses what has focus (a Pay or Sign
+            # in button) like `press return` does.
+            or cmd.verb == "hold"
+            and cmd.args.get("key") in FOCUS_KEYS
+        ):
+            return ""
+        els = SafetyGate._elements(cmd, targets)
+        if cmd.verb in ("click", "double", "el_press") and els and all(text_field(e) for e in els):
+            # Clicking into a password, sign-in or card field only focuses
+            # it: the typing and the Return after it ask.
+            return ""
+        for el in els:
+            if why := always_ask_target(el, screen, context):
+                return why
+        if under and not els:
+            # Only a description (`button "Pay now"`): read it as that element.
+            el = _described(under)
+            if el is not None:
+                if why := always_ask_target(el, screen, context):
+                    return f"{why.split(':', 1)[0]}: {under}"
+            elif cat := always_ask_category(under):
+                return f"{cat}: {under}"
+        draws = cmd.verb == "drag" or (cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse")
+        if draws and context and any(SIGNATURE.search(r) for r in readings(context)):
+            return "signature: drawing in a task about a signature"
+        return ""
+
+    @staticmethod
     def fast_field(el: object) -> bool:
         """An ordinary named text field the fast path may act on."""
         if not isinstance(el, dict):
@@ -2172,6 +2659,8 @@ class SafetyGate:
         held: Iterable[str] = (),
         allow_fast: bool = True,
         app: str | None = None,
+        screen: Sequence[dict] = (),
+        blind: str = "",
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2186,10 +2675,64 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking."""
+        lets Return in a text area run without asking.
+
+        `screen`: every element of this turn's table (a weak name such as an
+        expiry date asks when another element names a card). `blind`: why the
+        brain could not read what this line lands on although it reads the
+        screen (no table for the frame, an older one, no named focus); a line
+        that lands somewhere then asks, whatever the confirmations setting."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if always := self.always_ask(cmd, under, targets, context, screen):
+            # Credentials, signatures and payments ask whatever the score,
+            # the fast path or the confirmations setting (ordered_verdict).
+            return Verdict("confirm", f"always asks: {always}", force=True)
+        # Lines whose target nobody could read ask whatever the confirmations
+        # setting, with the reason the checks below give (or this one): a
+        # failed read could hide a password field or a Pay button, and text
+        # that moves focus with Tab goes on into a field neither the brain
+        # nor the client named (the client checks focus once, before it types).
+        unread = blind if blind and lands_blind(cmd) else ""
+        if not unread and cmd.verb in TEXT_VERBS:
+            unread = self._leaves_field(cmd, targets, app, screen)
+        if unread:
+            allow_fast = False
+        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
+        if unread and v.action != "deny":
+            if v.action == "allow":
+                return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
+            return replace(v, force=True)
+        return v
+
+    def _leaves_field(self, cmd: Command, targets: Sequence[dict], app: str | None, screen: Sequence[dict] = ()) -> str:
+        """Why typed text goes on into a field nobody named, or "": a Tab,
+        backtab or Escape and then more,
+        or a line break and then more in a single-line or unknown field,
+        where Enter moves to the next field. An editor's own
+        text area (a document app, a code editor's editor; macOS names the
+        app) keeps a Tab, and any text area or document keeps a line break.
+
+        On Windows and Linux a multi-line Edit control and a GTK text view
+        come through as "field" like a single-line one, so there the line
+        break rule holds only when the screen or the target names
+        credentials or a payment (a password field, a card field, a Pay
+        button): a letter typed into a field must not ask.
+        Telling multi-line fields apart in the clients is a follow-up."""
+        text = cmd.args["text"]
+        els = self._elements(cmd, targets)
+        if _goes_on_after_leaving(text):
+            editor = app if self.platform == "macos" else None
+            if not (els and all(editor_text_area(e, editor) for e in els)):
+                return TAB_UNREAD
+        if _breaks_then_goes_on(text) and not (els and all(e.get("role") in MULTILINE_ROLES for e in els)):
+            if self.platform == "macos" or _strong_categories([*screen, *els]) & {"credentials", "payment"}:
+                return BREAK_UNREAD
+        return ""
+
+    async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app) -> Verdict:
+        """The rules' verdict `v` (None: no rule matched) and the risk check."""
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
@@ -2201,7 +2744,7 @@ class SafetyGate:
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
-                # it run (dev #353). It asks like unknown focus does, unless
+                # it run. It asks like unknown focus does, unless
                 # the field is a single-line search or address field, or a
                 # plain Return (Shift at most) in a document or text area of
                 # an editor app the client named.
@@ -2241,7 +2784,8 @@ class SafetyGate:
         # held now, so `hold cmd` then `press delete` asks like `press
         # cmd+delete` even when both were assessed at once (public #332).
         # Holding a key does not ask by itself. With confirmations off,
-        # only quit and close shortcuts ask; deny rules still hold.
+        # only quit and close shortcuts and credentials, signatures and
+        # payments (`force`) ask; deny rules still hold.
         if v.action == "allow":
             again = self.rule_check(cmd)
             if again is not None and again.action != "allow":
@@ -2256,7 +2800,7 @@ class SafetyGate:
             v = Verdict(
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
-        if v.action == "confirm" and not self.confirmations:
+        if v.action == "confirm" and not self.confirmations and not v.force:
             closes = self.closes(cmd)
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
@@ -2330,6 +2874,7 @@ class SafetyGate:
                     ok = False
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.confirmed = True
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
